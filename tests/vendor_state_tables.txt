@@ -1,11 +1,11 @@
 # vendor_state_tables.txt -- GENERATED. Do not hand-edit.
 #
-# openclaw-version: 2026.11.7
-# state-schema-version: 36
-# generated: 2026-11-23
-# tables: 135
+# openclaw-version: 2026.11.12
+# state-schema-version: 40
+# generated: 2026-11-30
+# tables: 137
 #
-# source-bundle: sqlite-database-admission-BjULRM20.mjs
+# source-bundle: sqlite-database-admission-D_XCEsSU.mjs
 #   Recorded, not assumed: the generator writes the file it ACTUALLY resolved. That name
 #   is build output and rotates between releases, so it is evidence, not a locator.
 #
@@ -27,7 +27,7 @@
 #
 # Satellite sources read (bundle it came from, tables it adds beyond the main constant; the
 # featureLocalSql entry lists the tables every value in that object declares):
-#   featureLocalSql (getOpenClawStateFeatureSchemaSql)  [openclaw-state-feature-schema-CIMtRCgD.mjs, 10 copies]
+#   featureLocalSql (getOpenClawStateFeatureSchemaSql)  [openclaw-state-db-schema-additive-Dd2B7tXo.mjs, 13 copies]
 #     adds: user_profile_emails, user_profiles, worker_environment_session_attachments
 #
 # Why it exists
@@ -72,10 +72,12 @@ current_conversation_bindings
 delivery_queue_entries
 device_bootstrap_tokens
 device_pair_setup_completions
+device_pairing_browser_requests
 device_pairing_join_codes
 device_pairing_paired
 device_pairing_pending
 diagnostic_events
+durable_background_processes
 exec_approvals_config
 execution_decision_facts
 execution_identity_contexts
