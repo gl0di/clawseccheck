@@ -233,8 +233,14 @@ from .collector import agent_roster
 #: The ceiling moved to 2026.11.7 on 2026-11-23 (C-810). The battery regenerated against the
 #: installed 2026.11.7 equals the 2026.11.6 one on all 779 rows -- only its ``build`` stamp moved,
 #: so no rule changed and the chain is 9.5 = ... = 11.4, then 11.5 = 11.6 = 11.7.
+#:
+#: The ceiling moved to 2026.11.12 on 2026-11-30 (C-811). 2026.11.11 shipped a minified dist, so the
+#: test-side locators were ported first; then the battery run against the 2026.11.11 npm tarball and
+#: against the installed 2026.11.12 equals the 2026.11.7 one on all 779 rows -- only its ``build``
+#: stamp moves, so the chain continues 11.7 = 11.11 = 11.12 (11.8-11.10 were never installed here
+#: and are inside the window by interpolation, as every unread build between two read ones is).
 ORACLE_MIN = (2026, 9, 5)
-ORACLE_MAX = (2026, 11, 7)
+ORACLE_MAX = (2026, 11, 12)
 
 #: C-804: from this build an OpenAI model id matching the vendor's pre-GPT-5 pattern no longer
 #: implies the Codex harness. The pattern is the vendor's, verbatim.
