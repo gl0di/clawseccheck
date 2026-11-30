@@ -159,3 +159,70 @@ def test_pinned_battery_has_not_drifted_from_the_vendor(live):
 def test_the_bound_symbol_is_still_exported_by_name():
     require_dist()
     assert oracle.run_oracle([{"cfg": {}}]) == [None]
+
+
+# ------------------------------------------- C-811: the readers bite in both dist spellings
+_SPACED = """import { l as isRecord } from "./record-coerce-X.mjs";
+//#region src/commands/doctor/shared/retired-config-formats.ts
+function findRetiredConfigUpgradeRequirement(e) {
+\tconst t = [];
+\tif (isRecord(e.heartbeat)) t.push("heartbeat");
+\tt.push(n ? `${n}.${i}` : i);
+\tcheckKeys(e.talk, `talk.${x}`, ["mode", "voice"]);
+\tif (t.length === 0) return;
+\treturn { message: `x ${t.join(", ")}`, nextAction: "proseWord" };
+}
+//#endregion
+export { findRetiredConfigUpgradeRequirement as t };
+"""
+_MINIFIED = ('import{l as isRecord}from"./record-coerce-X.mjs";\n'
+             "//!src/commands/doctor/shared/retired-config-formats.ts\n"
+             "function findRetiredConfigUpgradeRequirement(e){const t=[];"
+             "if(isRecord(e.heartbeat))t.push(`heartbeat`);t.push(n?`${n}.${i}`:i);"
+             "checkKeys(e.talk,`talk.${x}`,[`mode`,`voice`]);if(t.length===0)return;"
+             "return{message:`x ${t.join(`, `)}`,nextAction:`proseWord`}}"
+             "export{findRetiredConfigUpgradeRequirement as t};")
+
+
+def _words(text: str) -> "set[str]":
+    body = oracle._region(text)
+    body = body[:oracle._CLOSING_GUARD_RE.search(body).start()]
+    words: "set[str]" = set()
+    for lit in oracle._string_literals(body):
+        oracle._literal_words(lit, words)
+    return words
+
+
+def test_the_export_reader_reads_both_spellings_and_nothing_else(tmp_path):
+    for name, text in (("s.mjs", _SPACED), ("m.mjs", _MINIFIED)):
+        (tmp_path / name).write_text(text, encoding="utf-8")
+        assert oracle._exports(tmp_path / name) == {"findRetiredConfigUpgradeRequirement": "t"}
+    (tmp_path / "none.mjs").write_text(_MINIFIED.split("export{")[0], encoding="utf-8")
+    assert oracle._exports(tmp_path / "none.mjs") == {}
+
+
+def test_the_region_and_function_readers_fail_loudly_on_a_missing_or_doubled_symbol():
+    assert oracle._region(_MINIFIED).startswith("//!src/commands/doctor/shared/")
+    assert oracle._region(_SPACED).startswith("//#region src/commands/doctor/shared/")
+    assert "export" not in oracle._region(_MINIFIED)
+    with pytest.raises(AssertionError):
+        oracle._region(_MINIFIED.replace("//!src/", "// src/"))
+    for text in (_SPACED, _MINIFIED):
+        assert oracle._function_text(text, oracle._FINDER).endswith("}\n")
+        with pytest.raises(AssertionError):
+            oracle._function_text(text, "visitAgentEntries")
+    doubled = _MINIFIED.replace("export{", "function findRetiredConfigUpgradeRequirement(e){}export{")
+    with pytest.raises(AssertionError):
+        oracle._function_text(doubled, oracle._FINDER)
+
+
+def test_the_vocabulary_is_the_same_in_both_spellings_and_stops_at_the_guard():
+    expected = {"heartbeat", "talk", "mode", "voice"}
+    assert _words(_SPACED) == expected
+    assert _words(_MINIFIED) == expected
+    # prose after the closing guard never counts; a moved guard is a failure, not a pass
+    assert not oracle._CLOSING_GUARD_RE.search(_MINIFIED.replace("t.length===0", "t.length===1"))
+    assert "proseWord" not in _words(_MINIFIED)
+    # a new retired key is a new word in either spelling
+    assert "newKey" in _words(_MINIFIED.replace("`voice`]", "`voice`,`newKey`]"))
+    assert "newKey" in _words(_SPACED.replace('"voice"]', '"voice", "newKey"]'))
