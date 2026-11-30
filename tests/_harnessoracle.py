@@ -124,15 +124,14 @@ _WANT = {
 
 
 def _exports(path: Path) -> "dict[str, str]":
-    import re
-    text = path.read_text(encoding="utf-8", errors="replace")
-    out: "dict[str, str]" = {}
-    for stmt in re.findall(r"^export \{(.+?)\};", text, re.M):
-        for part in stmt.split(","):
-            bits = part.strip().split(" as ")
-            if len(bits) == 2:
-                out[bits[0].strip()] = bits[1].strip()
-    return out
+    """``{real name: exported alias}`` from the bundle's own ``export {...}`` statement(s).
+
+    C-811: OpenClaw 2026.11.11 minified the dist (``export{a as t,b};`` mid-line, no
+    spaces), and the old ``^export \\{(.+?)\\};`` read parsed that as NO exports at all --
+    every binding below then reported "no longer exports". The shared, format-agnostic
+    reader handles both spellings; a bare ``b`` maps to itself (a barrel re-export)."""
+    from _distgrounding import js_exports
+    return js_exports(path.read_text(encoding="utf-8", errors="replace"))
 
 
 def dist_version() -> "str | None":

@@ -141,12 +141,14 @@ def test_vendor_chunks_operator_patterns_only_above_32_kib():
     text = "".join(path.read_text(errors="replace") for path in [
         dist_file("redact-*.mjs", symbol="replacePatternBounded",
                   contains="function replacePatternBounded")])
-    assert re.search(r"REDACT_REGEX_CHUNK_THRESHOLD = 32768;", text)
-    assert re.search(r"REDACT_REGEX_CHUNK_SIZE = 16384;", text)
+    # C-811: 2026.11.11 minified the dist (``REDACT_REGEX_CHUNK_THRESHOLD=32768;``), so the
+    # spacing around ``=`` and ``?`` is optional; the constants and names stay pinned.
+    assert re.search(r"\bREDACT_REGEX_CHUNK_THRESHOLD\s*=\s*32768;", text)
+    assert re.search(r"\bREDACT_REGEX_CHUNK_SIZE\s*=\s*16384;", text)
     # Built-ins are scanned whole; only a pattern that is not built-in reaches the chunked
     # replace. 2026.11.5 minified the loop variable (``pattern`` -> ``a``; the module-level
     # ``builtInResolvedPatterns`` set keeps its name), so pin the guard by shape: the
     # built-in exclusion must sit in the condition that selects ``replacePatternBounded``.
     assert re.search(
-        r"!builtInResolvedPatterns\.has\(\w+\)[^?;]*\? replacePatternBounded\(", text), (
+        r"!builtInResolvedPatterns\.has\(\w+\)[^?;]*\?\s*replacePatternBounded\(", text), (
         "the built-in / operator split moved - re-check what the chunked replace covers")
