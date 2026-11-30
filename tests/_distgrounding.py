@@ -185,21 +185,61 @@ SEALED_BUNDLES = frozenset({
 })
 
 
+def declaration_regex(declaration: str) -> "re.Pattern[str]":
+    """The regex for a top-level ``declaration`` in EITHER dist spelling (C-811).
+
+    OpenClaw 2026.11.11 ships its dist minified: whitespace stripped, every statement of a
+    module on one line, ``//#region src/x.ts`` turned into ``//!src/x.ts``. A declaration
+    that used to start a line (``^function X(`` / ``^const X = ``) now sits after a ``;`` or
+    a ``}`` mid-line. The anchor is therefore "starts a STATEMENT", not "starts a line": the
+    declaration must follow the start of a line, ``;``, ``{`` or ``}`` (whitespace between
+    allowed), and a space in ``declaration`` matches any whitespace -- required between two
+    word characters (``function X``), optional elsewhere (``X = `` vs ``X=``). What this gives
+    up is the old indentation tell between a top-level and a NESTED declaration, so the
+    callers ask :func:`js_is_top_level` (bracket depth 0, not inside a string or comment)
+    of every hit. Measured: 2026.11.12's ``tool-resolution-*.mjs`` declares a nested
+    ``function resolveConfiguredToolPolicies(`` after a ``;`` inside another function -- the
+    11.7 dist indented it, which the old ``^`` anchor excluded, and so must this one.
+    """
+    out = []
+    i = 0
+    while i < len(declaration):
+        c = declaration[i]
+        if c.isspace():
+            j = i
+            while j < len(declaration) and declaration[j].isspace():
+                j += 1
+            prev = declaration[i - 1] if i else ""
+            nxt = declaration[j] if j < len(declaration) else ""
+            word = re.compile(r"[\w$]")
+            out.append(r"\s+" if word.match(prev or " ") and word.match(nxt or " ") else r"\s*")
+            i = j
+            continue
+        out.append(re.escape(c))
+        i += 1
+    return re.compile(r"(?:^|(?<=[;{}]))" + "".join(out), re.M)
+
+
 @functools.lru_cache(maxsize=None)
 def _declaring_bundles(dist: Path, declaration: str) -> "tuple[Path, ...]":
-    """Every top-level bundle under ``dist`` with a line STARTING with ``declaration``.
+    """Every top-level bundle under ``dist`` with a statement STARTING with ``declaration``
+    (:func:`declaration_regex`: either dist spelling).
 
-    Bytes and a substring test before the anchored regex: the dist is ~370 MB, and an
-    anchored multi-line regex over a 70 MB file is ~25x slower than the substring test that
-    rules almost every bundle out."""
-    needle = declaration.encode()
-    rx = re.compile(b"^" + re.escape(needle), re.M)
+    Bytes and a cheap prefilter before the regex: the dist is ~370 MB, and a multi-line
+    regex over a 70 MB file is ~25x slower than the test that rules almost every bundle out.
+    The prefilter is the declaration's longest whitespace-free run, which both spellings
+    carry verbatim."""
+    rx = declaration_regex(declaration)
+    needle = max(declaration.split(), key=len).encode()
     found = []
     for path in sorted({p for ext in _JS_EXTS for p in dist.glob("*" + ext)}):
         if path.name in SEALED_BUNDLES:
             continue
         data = path.read_bytes()
-        if needle in data and rx.search(data):
+        if needle not in data:
+            continue
+        text = data.decode("utf-8", "replace")
+        if any(js_is_top_level(text, m.start()) for m in rx.finditer(text)):
             found.append(path)
     return tuple(found)
 
@@ -220,7 +260,7 @@ def dist_declaring(declaration: str, *, symbol: str) -> Path:
         raise AssertionError(
             f"no bundle under {dist} declares {declaration!r} (sealed helpers skipped: "
             f"{sorted(SEALED_BUNDLES)}). The dist IS installed, so {symbol!r} moved, was "
-            f"renamed or was inlined -- re-locate it with `grep -rlE '^{declaration}' "
+            f"renamed or was inlined -- re-locate it with `grep -rlE '{declaration}' "
             f"{dist}/*` and re-ground this citation; do not stand down."
         )
     if len(found) != 1:
@@ -297,23 +337,107 @@ _CATALOG_SECTION_RE = re.compile(r'\n\t*sectionId: "([a-z0-9_]+)"')
 # returns ``{id: {"sectionId", "profiles"}}`` with the same merge ``coreTools`` does (an
 # override replaces the default). It returns ``{}`` for the old form, so callers fall back.
 
+#: Previous significant characters after which a ``/`` opens a REGEX literal, not a division.
+_JS_REGEX_PREV = set("(,=:[!&|?{};+-*%<>~^")
+_JS_REGEX_KEYWORDS = frozenset({"return", "typeof", "case", "in", "of", "void", "delete",
+                                "throw", "new", "else", "do", "instanceof", "yield", "await"})
+
+
+def _js_skip_template(text: str, i: int) -> int:
+    """Index just past the template literal opening at *i*, ``${...}`` (and templates nested
+    inside it) stepped over. The minified dist (2026.11.11) writes EVERY string as a template,
+    so ``${n?`${n}.${i}`:i}`` -- a template inside a template -- is ordinary there."""
+    i += 1
+    while i < len(text):
+        c = text[i]
+        if c == "\\":
+            i += 2
+            continue
+        if c == "`":
+            return i + 1
+        if c == "$" and text.startswith("{", i + 1):
+            i = _js_matching(text, i + 1) + 1
+            continue
+        i += 1
+    raise AssertionError("unterminated template literal in the dist")
+
+
 def _js_skip_string(text: str, i: int) -> int:
     """Index just past the string literal opening at *i* (``"``, ``'`` or a backtick)."""
     q = text[i]
+    if q == "`":
+        return _js_skip_template(text, i)
     i += 1
     while i < len(text) and text[i] != q:
         i += 2 if text[i] == "\\" else 1
     return i + 1
 
 
-def _js_split_top(text: str) -> "list[str]":
-    """Split *text* on commas that sit at bracket depth 0 (strings stepped over)."""
-    parts, depth, start, i = [], 0, 0, 0
+def _js_skip_regex(text: str, i: int) -> int:
+    """Index just past the regex literal opening at *i* (``/``), flags included."""
+    i += 1
+    in_class = False
     while i < len(text):
+        c = text[i]
+        if c == "\\":
+            i += 2
+            continue
+        if c == "\n":
+            raise AssertionError("unterminated regex literal in the dist")
+        if c == "[":
+            in_class = True
+        elif c == "]":
+            in_class = False
+        elif c == "/" and not in_class:
+            i += 1
+            while i < len(text) and (text[i].isalnum() or text[i] in "_$"):
+                i += 1
+            return i
+        i += 1
+    raise AssertionError("unterminated regex literal in the dist")
+
+
+def _js_tokens(text: str, i: int = 0):
+    """Yield ``(index, char)`` for every character of *text* from *i* that is CODE: string,
+    template, comment and regex-literal bodies are stepped over (their opening index is not
+    yielded either). The one place the dist's lexical layer is modelled, so the bracket
+    matcher and the top-level splitter cannot disagree about what is a bracket."""
+    prev = ""        # previous significant code char
+    word = ""        # identifier the previous significant char ended, if any
+    n = len(text)
+    while i < n:
         c = text[i]
         if c in "\"'`":
             i = _js_skip_string(text, i)
+            prev, word = '"', ""
             continue
+        if c == "/" and i + 1 < n and text[i + 1] == "/":
+            j = text.find("\n", i)
+            i = n if j < 0 else j
+            continue
+        if c == "/" and i + 1 < n and text[i + 1] == "*":
+            j = text.find("*/", i + 2)
+            assert j >= 0, "unterminated block comment in the dist"
+            i = j + 2
+            continue
+        if c == "/" and (prev == "" or prev in _JS_REGEX_PREV or word in _JS_REGEX_KEYWORDS):
+            i = _js_skip_regex(text, i)
+            prev, word = '"', ""
+            continue
+        if not c.isspace():
+            if c.isalnum() or c in "_$":
+                word = word + c if (prev.isalnum() or prev in "_$") and i and not text[i - 1].isspace() else c
+            else:
+                word = ""
+            prev = c
+        yield i, c
+        i += 1
+
+
+def _js_split_top(text: str) -> "list[str]":
+    """Split *text* on commas that sit at bracket depth 0 (strings stepped over)."""
+    parts, depth, start = [], 0, 0
+    for i, c in _js_tokens(text):
         if c in "([{":
             depth += 1
         elif c in ")]}":
@@ -321,7 +445,6 @@ def _js_split_top(text: str) -> "list[str]":
         elif c == "," and depth == 0:
             parts.append(text[start:i])
             start = i + 1
-        i += 1
     parts.append(text[start:])
     return [p.strip() for p in parts if p.strip()]
 
@@ -329,19 +452,99 @@ def _js_split_top(text: str) -> "list[str]":
 def _js_matching(text: str, i: int) -> int:
     """Index of the bracket closing the one that opens at *i*."""
     depth = 0
-    while i < len(text):
-        c = text[i]
-        if c in "\"'`":
-            i = _js_skip_string(text, i)
-            continue
+    for j, c in _js_tokens(text, i):
         if c in "([{":
             depth += 1
         elif c in ")]}":
             depth -= 1
             if depth == 0:
-                return i
-        i += 1
-    raise AssertionError("unbalanced bracket in the tool catalog")
+                return j
+    raise AssertionError("unbalanced bracket in the dist")
+
+
+def js_is_top_level(text: str, pos: int) -> bool:
+    """Whether *pos* is CODE at bracket depth 0 of *text* -- not nested in a function body,
+    object or call, and not inside a string, template, comment or regex literal. The
+    minified dist's replacement for "the line starts with it" (which an indented nested
+    declaration never did)."""
+    depth = 0
+    for j, c in _js_tokens(text):
+        if j >= pos:
+            return j == pos and depth == 0
+        if c in "([{":
+            depth += 1
+        elif c in ")]}":
+            depth -= 1
+    return False
+
+
+# --------------------------------------------------------------------------------------
+# C-811: format-agnostic readers (the 2026.11.11 dist is minified)
+# --------------------------------------------------------------------------------------
+def js_function_text(text: str, name: str) -> str:
+    """The whole text of the ONE top-level ``function name(...) {...}`` declared in *text*,
+    in either dist spelling (spaced and line-broken, or minified onto one line).
+
+    Located by :func:`declaration_regex` and closed by bracket matching, not by layout: the
+    old ``^function name\\(.*?\\n}\\n`` read needed the closing brace alone on a line, which
+    the minified dist never writes. Zero or several declarations is an ``AssertionError``
+    -- several used to be invisible (the first one won)."""
+    hits = [m for m in declaration_regex(f"function {name}(").finditer(text)
+            if js_is_top_level(text, m.start() + len(m.group(0)) - len(m.group(0).lstrip()))]
+    assert len(hits) == 1, (
+        f"{len(hits)} declarations of function {name} in this bundle -- needs exactly one")
+    m = hits[0]
+    start = m.start() + len(m.group(0)) - len(m.group(0).lstrip())
+    params_open = m.end() - 1
+    params_close = _js_matching(text, params_open)
+    body_open = params_close + 1
+    while body_open < len(text) and text[body_open].isspace():
+        body_open += 1
+    assert text.startswith("{", body_open), f"function {name}: no body after its parameters"
+    return text[start:_js_matching(text, body_open) + 1]
+
+
+_JS_EXPORT_RE = re.compile(r"(?:^|(?<=[;}\s]))export\s*\{([^{}]*)\}")
+
+
+def js_exports(text: str) -> "dict[str, str]":
+    """``{local name: exported name}`` over every ``export { a as b, c }`` statement in
+    *text*, spaced or minified (``export{a as b,c};``), anywhere on a line. A bare ``c``
+    maps to itself."""
+    out: "dict[str, str]" = {}
+    for stmt in _JS_EXPORT_RE.findall(text):
+        for part in stmt.split(","):
+            bits = part.split()
+            if len(bits) == 3 and bits[1] == "as":
+                out[bits[0]] = bits[2]
+            elif len(bits) == 1:
+                out[bits[0]] = bits[0]
+    return out
+
+
+_JS_REGION_RE = re.compile(r"^//(?:#region |!)(\S+)[^\n]*\n", re.M)
+_JS_REGION_END_RE = re.compile(r"^//#endregion\b|^//!|(?:^|(?<=[;}]))export\s*\{", re.M)
+
+
+def js_regions(text: str) -> "list[tuple[str, str]]":
+    """``[(source path, region text)]`` for each source module bundled into *text*.
+
+    The unminified dist brackets each with ``//#region src/x.ts`` ... ``//#endregion``; the
+    minified one (2026.11.11) only opens each with ``//!src/x.ts`` -- the region then runs to
+    the next ``//!`` opener or the bundle's trailing ``export{...}``. Both shapes return the
+    same thing: the code of that one module, marker lines excluded."""
+    out = []
+    for m in _JS_REGION_RE.finditer(text):
+        end = _JS_REGION_END_RE.search(text, m.end())
+        out.append((m.group(1), text[m.end():end.start() if end else len(text)]))
+    return out
+
+
+def js_lit(value: str) -> str:
+    """A regex fragment matching the JS string literal *value* in any quoting: ``"v"``,
+    ``'v'`` or a plain template ``\u0060v\u0060`` (the minified dist's spelling)."""
+    v = re.escape(value)
+    return f'(?:"{v}"|\'{v}\'|`{v}`)'
 
 
 _PROFILES_FIELD_RE = re.compile(r"profiles:\s*\[([^\]]*)\]")
