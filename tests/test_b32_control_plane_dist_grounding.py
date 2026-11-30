@@ -50,7 +50,8 @@ def _extract_gateway_control_plane_tools(text: str) -> frozenset:
     )
     body = match.group(1)
     members: set = set()
-    for literal, symbol in re.findall(r'"([^"]+)"|(\bAUTOMATIONS_TOOL_NAME\b)', body):
+    # any quoting: the minified dist (C-811) writes each literal as a backtick template
+    for literal, symbol in re.findall(r"""["'`]([^"'`]+)["'`]|(\bAUTOMATIONS_TOOL_NAME\b)""", body):
         if symbol:
             members.add("automations")
         elif literal:

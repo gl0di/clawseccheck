@@ -45,7 +45,7 @@ import re
 import shutil
 
 import pytest
-from _distgrounding import SEALED_BUNDLES, dist_text, require_dist
+from _distgrounding import SEALED_BUNDLES, dist_text, js_lit, require_dist
 
 import _toolgrantoracle as oracle
 from clawseccheck import toolgrant
@@ -76,6 +76,24 @@ _DIST_ALIASES = {
     "cron": "automations",
 }
 
+#: ``const TOOL_NAME_ALIASES = <Map or object literal>`` in either dist spelling (C-811).
+_ALIASES_DECL_RE = re.compile(
+    r"const\s+TOOL_NAME_ALIASES\s*=\s*(?:/\*[^*]*\*/\s*)?"
+    r"(?:new\s+Map\(\s*\[(.*?)\]\s*\)|\{(.*?)\})",
+    re.S)
+#: One string literal in any JS quoting: ``"v"``, ``'v'`` or a plain template.
+_JS_STR = r"""(?:"([^"]*)"|'([^']*)'|`([^`$]*)`)"""
+#: ``"k": "v"`` (object) and ``["k", "v"]`` (Map) both reduce to a quoted pair.
+_ALIAS_PAIR_RE = re.compile(_JS_STR + r"\s*[:,]\s*" + _JS_STR)
+
+
+def _alias_pairs(body: str) -> dict:
+    return {
+        next(k for k in m.groups()[:3] if k is not None):
+        next(v for v in m.groups()[3:] if v is not None)
+        for m in _ALIAS_PAIR_RE.finditer(body)
+    }
+
 
 def test_dist_tool_name_aliases_has_four_entries_including_cron_and_tool_call():
     text = dist_text("tool-policy-shared-*.js", symbol="TOOL_NAME_ALIASES",
@@ -85,13 +103,11 @@ def test_dist_tool_name_aliases_has_four_entries_including_cron_and_tool_call():
     # `/* @__PURE__ */ new Map([["bash", "exec"], ...])`. The three pairs are byte-identical
     # across that move — verified 2026-09-06 — so a shape-only assertion would have reported
     # a drift that did not happen. The symbol is the anchor (B-728); its container is not.
-    match = re.search(
-        r"const TOOL_NAME_ALIASES = (?:/\*[^*]*\*/\s*)?(?:new Map\(\[(.*?)\]\)|\{(.*?)\})",
-        text, re.S)
+    # C-811: 2026.11.11 minified the dist -- no spaces, every string a backtick template.
+    match = _ALIASES_DECL_RE.search(text)
     assert match, "TOOL_NAME_ALIASES literal not found — re-ground toolgrant._TOOL_NAME_ALIASES"
     body = match.group(1) if match.group(1) is not None else match.group(2)
-    # `"k": "v"` (object) and `["k", "v"]` (Map) both reduce to a quoted pair.
-    entries = dict(re.findall(r'"([^"]+)"\s*[:,]\s*"([^"]+)"', body))
+    entries = _alias_pairs(body)
     # openclaw@2026.10.10 added "tool_call" -> "dispatch_action" (CLAWSECCHECK-B-1007).
     assert entries == _DIST_ALIASES, entries
     assert toolgrant._TOOL_NAME_ALIASES == entries
@@ -120,9 +136,9 @@ def test_cron_alias_resolves_the_same_as_automations():
 def test_dist_profile_enum_matches_the_known_set():
     text = dist_text("zod-schema.agent-runtime-*.js", symbol="ToolProfileSchema",
                      contains="ToolProfileSchema")
-    block = re.search(r"ToolProfileSchema = union\(\[(.*?)\]\)", text, re.S)
+    block = re.search(r"ToolProfileSchema\s*=\s*union\(\s*\[(.*?)\]\s*\)", text, re.S)
     assert block, "ToolProfileSchema not found — re-ground _CORE_TOOL_PROFILES's key set"
-    found = set(re.findall(r'literal\("([a-z]+)"\)', block.group(1)))
+    found = set(re.findall(r'literal\(\s*["\'`]([a-z]+)["\'`]\s*\)', block.group(1)))
     assert found == set(toolgrant._CORE_TOOL_PROFILES)
 
 
@@ -306,9 +322,13 @@ def test_dist_still_lets_write_allow_apply_patch():
     # pinned by SHAPE (flag && name === "apply_patch" && write in the allowlist), not by the
     # old ``writeAllowsApplyPatch`` / ``normalized`` names. ``contains`` selects the real
     # module over the 2-line re-export stub that shares the filename prefix.
+    # C-811: the minified dist (2026.11.11) writes `matchesAnyGlobPattern(\`write\`,i)`, so
+    # ``contains`` is the quote-free function name and the shape is spelling-agnostic.
     text = dist_text("tool-policy-match-*.js", symbol="the write => apply_patch implication",
-                     contains='matchesAnyGlobPattern("write"')
-    assert re.search(r'\b\w+ && \w+ === "apply_patch" && matchesAnyGlobPattern\("write", \w+\)', text), (
+                     contains="matchesAnyGlobPattern(")
+    assert re.search(
+        r"\b\w+\s*&&\s*\w+\s*===\s*" + js_lit("apply_patch")
+        + r"\s*&&\s*matchesAnyGlobPattern\(\s*" + js_lit("write") + r"\s*,\s*\w+\s*\)", text), (
         "the write => apply_patch implication moved — re-ground granted()"
     )
 
@@ -329,11 +349,15 @@ def test_dist_agent_tools_falls_back_to_agents_defaults_only_without_a_roster():
     # the re-export stub that shares the filename prefix.
     text = dist_text("agent-tools.policy-*.js", symbol="resolveEffectiveToolPolicy's agentTools",
                      contains="!hasAgentRosterProperty(")
-    assert re.search(r"\b(\w+) = e\.config \? \(e\.config\.agents\?\.defaults\)\?\.tools : void 0", text), (
-        "agents.defaults.tools is no longer the fallback source — re-ground granted()"
-    )
+    # C-811: spacing-agnostic (the minified dist writes ``a=e.config?(...)?.tools:void 0``),
+    # and the fallback must be THE local the defaults were read into, not any identifier.
+    defaults = re.search(
+        r"\b(\w+)\s*=\s*e\.config\s*\?\s*\(e\.config\.agents\?\.defaults\)\?\.tools\s*:\s*void 0",
+        text)
+    assert defaults, "agents.defaults.tools is no longer the fallback source — re-ground granted()"
     assert re.search(
-        r"\?\.tools \?\? \(e\.config && !hasAgentRosterProperty\(e\.config\) \? \w+ : void 0\)", text
+        r"\?\.tools\s*\?\?\s*\(e\.config\s*&&\s*!hasAgentRosterProperty\(e\.config\)\s*\?\s*"
+        + re.escape(defaults.group(1)) + r"\s*:\s*void 0\)", text
     ), "the no-roster-only fallback moved — re-ground granted()"
 
 
@@ -553,7 +577,9 @@ def test_every_sealed_bundle_is_import_free_in_the_installed_dist():
     the same skip, and a second sealed helper shows up as a locate failure rather than as
     silence."""
     dist = require_dist()
-    relative_import = re.compile(rb'(?:\bfrom\s+|^import\s+)"\./', re.M)
+    # either dist spelling: ``from "./x"`` / ``import "./x"`` and the minified ``from"./x"`` /
+    # ``;import"./x"`` (C-811) -- a spaced-only regex would pass a minified helper vacuously
+    relative_import = re.compile(rb'(?:\bfrom\s*|(?:^|(?<=[;}]))import\s*)"\./', re.M)
     for name in sorted(SEALED_BUNDLES):
         path = dist / name
         if not path.is_file():  # an older build predates the helper; nothing to grade

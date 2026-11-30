@@ -214,7 +214,9 @@ def test_the_catalog_parse_accounts_for_every_id():
     """
     text = _catalog_text()
     tools, categories = _tool_ids(text), _category_ids(text)
-    every = set(re.findall(r'\n\t*id: "([a-z0-9_]+)",', text))
+    # every `id:` record in either dist spelling (C-811: `{id:`x`,` minified)
+    every = {m.group(2) for m in re.finditer(
+        r"""(?:^|[{,])\s*id:\s*(["'`])([a-z0-9_]+)\1\s*,""", text, re.M)}
     assert len(tools) > 20, f"only {len(tools)} tool ids — the parse went stale"
     assert categories, "no category records — the parse went stale"
     # NOT asserted: that the two sets are disjoint. Measured — `nodes` and `sessions` are
@@ -253,7 +255,8 @@ def test_sessions_history_is_still_described_as_sanitized():
     The distinction that still matters is DEFINITION vs mention — `= "..."` — so a file that
     only imports or references the name cannot satisfy this.
     """
-    pattern = re.compile(r'SESSIONS_HISTORY_TOOL_DISPLAY_SUMMARY\s*=\s*"([^"]*)"')
+    # any quoting: the minified dist (C-811) writes the string as a backtick template
+    pattern = re.compile(r"""SESSIONS_HISTORY_TOOL_DISPLAY_SUMMARY\s*=\s*(["'`])((?:(?!\1).)*)\1""")
     dist = require_dist()
     found = []
     # B-784: `*.js` alone made this read "the constant is gone" on 2026.9.3, which is the
@@ -262,7 +265,7 @@ def test_sessions_history_is_still_described_as_sanitized():
     for path in sorted(p for ext in _JS_EXTS for p in dist.rglob("*" + ext)):
         m = pattern.search(path.read_text(encoding="utf-8", errors="replace"))
         if m:
-            found.append((path.name, m.group(1)))
+            found.append((path.name, m.group(2)))
     assert found, (
         "no dist module DEFINES SESSIONS_HISTORY_TOOL_DISPLAY_SUMMARY — the constant is "
         "gone, not merely moved, so re-ground the exclusion")

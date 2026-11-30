@@ -63,7 +63,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from _distgrounding import SEALED_BUNDLES, require_dist
+from _distgrounding import SEALED_BUNDLES, declaration_regex, js_is_top_level, require_dist
 
 TESTS = Path(__file__).resolve().parent
 ROOT = TESTS.parent
@@ -94,22 +94,27 @@ SCRATCH_ROOT = None
 
 # --------------------------------------------------------------------------- locating
 
-#: name of the module role -> (declaration regex, names to export by their real names)
+#: name of the module role -> (top-level declaration, names to export by their real names).
+#: The declaration is matched by ``_distgrounding.declaration_regex`` -- statement-start, not
+#: line-start, in either dist spelling -- and must sit at bracket depth 0 (C-811: 2026.11.11
+#: ships the dist minified; 2026.11.12's ``tool-resolution-*.mjs`` NESTS a second
+#: ``function resolveConfiguredToolPolicies(`` inside another function, which the old ``^``
+#: anchor excluded only because the spaced dist indented it).
 _MODULES = {
-    "policies": (r"^function resolveConfiguredToolPolicies\(", ["resolveConfiguredToolPolicies"]),
-    "match": (r"^function isToolAllowedByPolicies\(", ["isToolAllowedByPolicies"]),
-    "scope": (r"^function resolveAgentConfig\(", ["resolveAgentConfig"]),
-    "roster": (r"^function hasAgentRosterProperty\(", ["hasAgentRosterProperty", "listAgentEntries"]),
+    "policies": ("function resolveConfiguredToolPolicies(", ["resolveConfiguredToolPolicies"]),
+    "match": ("function isToolAllowedByPolicies(", ["isToolAllowedByPolicies"]),
+    "scope": ("function resolveAgentConfig(", ["resolveAgentConfig"]),
+    "roster": ("function hasAgentRosterProperty(", ["hasAgentRosterProperty", "listAgentEntries"]),
     "catalog": (
-        r"^function resolveCoreToolProfilePolicy\(",
+        "function resolveCoreToolProfilePolicy(",
         ["CORE_TOOL_PROFILES", "CORE_TOOL_GROUPS", "resolveCoreToolProfilePolicy", "PROFILE_OPTIONS"],
     ),
     "shared": (
-        r"^const TOOL_NAME_ALIASES\b",
+        "const TOOL_NAME_ALIASES =",
         ["TOOL_NAME_ALIASES", "TOOL_GROUPS", "normalizeToolPolicyName"],
     ),
     "shipped": (
-        r"^const SHIPPED_PLUGIN_POLICY_FAMILY_CORE_TOOLS\b",
+        "const SHIPPED_PLUGIN_POLICY_FAMILY_CORE_TOOLS =",
         ["SHIPPED_PLUGIN_POLICY_FAMILY_CORE_TOOLS", "SHIPPED_CORE_POLICY_RENAMES"],
     ),
 }
@@ -133,22 +138,30 @@ def _declares(path: Path, role: str) -> bool:
 
 @functools.lru_cache(maxsize=None)
 def _scan(dist: Path) -> dict:
-    """``{role: (bundle, ...)}`` for every bundle under ``dist`` declaring that role's symbol.
+    """``{role: (bundle, ...)}`` for every bundle under ``dist`` declaring that role's symbol
+    at TOP LEVEL (``declaration_regex`` + ``js_is_top_level``, either dist spelling).
 
-    One pass, bytes, no decoding: the dist is ~230 MB, and reading it once per role was most
-    of the run. Only the small list of matches is kept, never the text."""
-    rxs = {}
-    for role, (pattern, _) in _MODULES.items():
-        symbol = re.search(r"(?:function|const) (\w+)", pattern).group(1).encode()
-        rxs[role] = (symbol, re.compile(pattern.encode(), re.M))
+    One pass, bytes first: the dist is ~230 MB, and reading it once per role was most of the
+    run. A substring prefilter (the declaration's longest whitespace-free run, which both
+    spellings carry verbatim) rules almost every bundle out before any decoding; only the
+    small list of matches is kept, never the text."""
+    rxs = {
+        role: (max(decl.split(), key=len).encode(), declaration_regex(decl))
+        for role, (decl, _) in _MODULES.items()
+    }
     found = {role: [] for role in _MODULES}
     for path in sorted(list(dist.glob("*.mjs")) + list(dist.glob("*.js"))):
         if path.name in SEALED_BUNDLES:
             continue  # a dependency-closure copy of every declaration, never the site itself
         data = path.read_bytes()
-        for role, (symbol, rx) in rxs.items():
-            # A substring test first: an anchored multi-line regex over 70 MB is ~25x slower.
-            if symbol in data and rx.search(data):
+        text = None
+        for role, (needle, rx) in rxs.items():
+            if needle not in data:
+                continue
+            if text is None:
+                text = data.decode("utf-8", "replace")
+            if any(js_is_top_level(text, m.start() + len(m.group(0)) - len(m.group(0).lstrip()))
+                   for m in rx.finditer(text)):
                 found[role].append(path)
     return {role: tuple(paths) for role, paths in found.items()}
 
@@ -179,22 +192,36 @@ def locate(role: str) -> Path:
     found = list(_scan(dist)[role])
     if len(found) != 1:
         raise AssertionError(
-            f"{len(found)} bundle(s) under {dist} declare {pattern!r} "
+            f"{len(found)} bundle(s) under {dist} declare {pattern!r} at top level "
             f"({', '.join(p.name for p in found) or 'none'}); the {role!r} module needs exactly "
             f"one. Re-locate it with `grep -rlE {pattern!r} {dist}/*` and re-ground the harness."
         )
     return found[0]
 
 
+#: A static ``import``/``export ... from`` specifier pointing at a sibling bundle, in either
+#: dist spelling: ``} from "./x.mjs"`` / ``import "./x.mjs"`` (spaced) and ``}from"./x.mjs"`` /
+#: ``;import"./x.mjs"`` (minified, mid-line).
+_REL_FROM_RE = re.compile(r'(\bfrom\s*")\./')
+_REL_BARE_RE = re.compile(r'((?:^|(?<=[;}]))import\s*")\./', re.M)
+#: The bundle's export clause: ``export { a as t, b };`` on its own line (spaced) or
+#: ``...;export{a as t,b};`` closing the last line (minified).
+_EXPORT_CLAUSE_RE = re.compile(r"(?:^|(?<=[;}]))export\s*\{[^{}]*\};?", re.M)
+
+
 def _rewrite(path: Path, exports, dist: Path) -> str:
     """Bundle text with relative imports made absolute and the export clause replaced."""
     src = path.read_text(encoding="utf-8")
     base = "file://" + str(dist) + "/"
-    src, n_from = re.subn(r'(\bfrom\s+")\./', lambda m: m.group(1) + base, src)
-    src, n_bare = re.subn(r'(^import\s+")\./', lambda m: m.group(1) + base, src, flags=re.M)
+    src, n_from = _REL_FROM_RE.subn(lambda m: m.group(1) + base, src)
+    src, n_bare = _REL_BARE_RE.subn(lambda m: m.group(1) + base, src)
     assert n_from + n_bare, f"{path.name}: no relative import was rewritten — bundle shape moved"
-    clauses = list(re.finditer(r"^export\s*\{[^}]*\};?[ \t]*$", src, re.M))
+    clauses = [m for m in _EXPORT_CLAUSE_RE.finditer(src) if js_is_top_level(src, m.start())]
     assert len(clauses) == 1, f"{path.name}: expected one export clause, found {len(clauses)}"
+    # Everything after the clause is dropped below, so it must be nothing: a statement after
+    # it would be silently cut out of the vendor's module.
+    assert not src[clauses[0].end():].strip(), (
+        f"{path.name}: code follows the export clause — bundle shape moved")
     for name in exports:
         assert re.search(r"\b(?:function|const)\s+%s\b" % re.escape(name), src), (
             f"{path.name} no longer declares {name!r}"
@@ -292,10 +319,34 @@ def link_vendor_packages(scratch: Path, dist: Path) -> None:
     ``agent-scope-config``). Node resolves those by walking up from the importing file, and the
     copies sit in ``scratch``, not beside the install -- so point ``scratch/node_modules`` at
     the installed package's own. Resolution only; no bundle byte changes, and nothing is
-    written outside ``scratch``. Shared by ``test_c684_default_agent_differential.py``."""
-    pkgs = dist.parent / "node_modules"
-    if pkgs.is_dir():
-        (scratch / "node_modules").symlink_to(pkgs, target_is_directory=True)
+    written outside ``scratch``. Shared by ``test_c684_default_agent_differential.py``.
+
+    Node's walk-up, reproduced: package NAME ``n`` resolves in the NEAREST ``node_modules``
+    above the dist that holds ``n`` (a scoped ``@s/n`` likewise, member by member). An npm
+    install nests one in the package (``openclaw/node_modules``); a tarball extracted beside
+    an ``npm install``-ed tree (``x/package/dist`` with a partial ``x/package/node_modules``
+    and the rest in ``x/node_modules`` -- the ``CSC_OPENCLAW_DIST`` lab layout) splits them
+    across two, so one symlink to either would miss packages node itself finds. The scratch
+    ``node_modules`` is therefore a real directory of symlinks, nearest level first; a
+    linked package's own imports resolve from its real path, as they do for the vendor."""
+    levels = [parent / "node_modules" for parent in dist.parents
+              if (parent / "node_modules").is_dir()]
+    if not levels:
+        return
+    merged = scratch / "node_modules"
+    merged.mkdir()
+    for level in levels:
+        for entry in sorted(level.iterdir()):
+            if entry.name.startswith("."):
+                continue  # npm's own bookkeeping (.bin, .package-lock.json), not a package
+            if entry.name.startswith("@") and entry.is_dir():
+                scope = merged / entry.name
+                scope.mkdir(exist_ok=True)
+                for member in sorted(entry.iterdir()):
+                    if not (scope / member.name).exists() and not (scope / member.name).is_symlink():
+                        (scope / member.name).symlink_to(member, target_is_directory=True)
+            elif not (merged / entry.name).exists() and not (merged / entry.name).is_symlink():
+                (merged / entry.name).symlink_to(entry, target_is_directory=entry.is_dir())
 
 
 def _execute(want, rows=(), tools=()) -> dict:

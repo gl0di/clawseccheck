@@ -548,6 +548,12 @@ def js_lit(value: str) -> str:
 
 
 _PROFILES_FIELD_RE = re.compile(r"profiles:\s*\[([^\]]*)\]")
+#: C-811: the minified dist (2026.11.11) writes every string as a backtick template, so a
+#: profile / tool-id literal is matched in any of the three quotings (same quote both ends).
+_PROFILE_LIT_RE = re.compile(r"""(["'`])([a-z]+)\1""")
+_TOOL_ID_LIT_RE = re.compile(r"""(["'`])[a-z0-9_]+\1""")
+#: A CATEGORY record ``{ id: "x", label: ... }`` in either layout (spaced, or ``{id:`x`,label:``).
+_CATALOG_CATEGORY_RE = re.compile(r"""\{\s*id:\s*(["'`])([a-z0-9_]+)\1\s*,\s*label:""")
 
 
 def catalog_tool_records(text: str) -> "dict[str, dict]":
@@ -564,22 +570,25 @@ def catalog_tool_records(text: str) -> "dict[str, dict]":
         assert len(args) == 3, f"coreTools call with {len(args)} args -- the builder changed"
         section = args[0].strip("\"'`")
         dm = _PROFILES_FIELD_RE.search(args[1])
-        default_profiles = re.findall(r'"([a-z]+)"', dm.group(1)) if dm else []
+        default_profiles = [m[1] for m in _PROFILE_LIT_RE.findall(dm.group(1))] if dm else []
         assert args[2].startswith("[") and args[2].endswith("]"), "coreTools tools arg moved"
         for entry in _js_split_top(args[2][1:-1]):
             assert entry.startswith("[") and entry.endswith("]"), entry[:60]
             fields = _js_split_top(entry[1:-1])
-            if not re.fullmatch(r'"[a-z0-9_]+"', fields[0]):
+            if not _TOOL_ID_LIT_RE.fullmatch(fields[0]):
                 # an id spelled as an IMPORTED identifier (`AUTOMATIONS_TOOL_NAME`): the old
                 # one-literal-per-tool parser never saw those either (66 tools on 2026.10.4),
                 # and resolving it would need the sibling bundle -- left out, as before
                 continue
-            tool_id = fields[0].strip('"')
+            tool_id = fields[0][1:-1]
             profiles = default_profiles
-            if len(fields) > 2:
-                om = _PROFILES_FIELD_RE.search(fields[2])
+            # the per-tool overrides are the entry's trailing OBJECT field: ``[id, {..}]``
+            # (the builder is ``([n, r]) => ({..., ...t, ...r})``) or, with a description,
+            # ``[id, "desc", {..}]`` -- read by shape, not by position
+            if len(fields) > 1 and fields[-1].startswith("{"):
+                om = _PROFILES_FIELD_RE.search(fields[-1])
                 if om:
-                    profiles = re.findall(r'"([a-z]+)"', om.group(1))
+                    profiles = [m[1] for m in _PROFILE_LIT_RE.findall(om.group(1))]
             out[tool_id] = {"sectionId": section, "profiles": profiles}
     return out
 
@@ -608,8 +617,4 @@ def catalog_tool_ids(text: str) -> set:
 
 def catalog_category_ids(text: str) -> set:
     """Ids of CATEGORY records (the ones carrying ``label``)."""
-    return {
-        m.group(1)
-        for m in _CATALOG_RECORD_RE.finditer(text)
-        if re.match(r'\n\t*label:', m.group(2))
-    }
+    return {m.group(2) for m in _CATALOG_CATEGORY_RE.finditer(text)}
