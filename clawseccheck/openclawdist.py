@@ -473,7 +473,13 @@ def self_reported_version(config: "dict | None") -> str:
 # The same day's triage (workspace docs/research/openclaw-11.7-triage-2026-11-23.md) found no new
 # advisory, a +0/-0 config schema, default-diff 67 unchanged / 0 flipped / 141 unlocatable with both
 # controls passing, and the real-fleet FP gate clean (no new FAIL).
-GROUNDED_MAX_VERSION: "tuple[int, int, int]" = (2026, 11, 7)
+# Raised to 2026.11.12 on 2026-11-30 (C-811), over 2026.11.7. 2026.11.11 shipped a minified dist,
+# so the test-side dist readers were ported first (both spellings, pinned both ways). Then the
+# config snapshot (167 paths), the state snapshot (schema 40, 137 vendor tables: +2 from
+# 2026.11.11) and the citation baseline were re-grounded on the installed 11.12, the B391 rows
+# for 11.11 and 11.12 added, both windowed ports re-validated with unchanged batteries, and the
+# tool-grant tables gained skill_library (2026.11.11's split from skill_workshop).
+GROUNDED_MAX_VERSION: "tuple[int, int, int]" = (2026, 11, 12)
 
 
 def grounding_gap(installed_version: "str | None"):
