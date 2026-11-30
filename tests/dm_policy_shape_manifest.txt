@@ -2,11 +2,11 @@
 # Do not hand-edit. Regenerate on an OpenClaw upgrade re-baseline (this is a step in
 # that protocol -- see docs/process/OPENCLAW_UPGRADE_PROTOCOL.md).
 #
-# version: 2026.11.7   channels: 28   with-a-dm-policy-surface: 19
-# generated: 2026-11-23
+# version: 2026.11.12   channels: 28   with-a-dm-policy-surface: 19
+# generated: 2026-11-30
 # depth-cap: 20
-# converged: yes  (cap+8 yields 5668 total paths vs 5668)
-# source-module: schema-YV6NlbsK.mjs   export: buildConfigSchemaCore   (+2 agreeing alias export(s))
+# converged: yes  (cap+8 yields 5745 total paths vs 5745)
+# source-module: schema-dlobQRkA.mjs   export: buildConfigSchemaCore   (+2 agreeing alias export(s))
 # nested_dm_policy=yes channels: matrix
 # excluded as non-channel siblings of channels.*: defaults, modelByChannel (see NON_CHANNEL_SIBLINGS in this script for why)
 #
