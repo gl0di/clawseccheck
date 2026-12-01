@@ -2686,8 +2686,10 @@ def _scan_skill_pycs(base_dir: Path, ctx) -> None:
                     _gap(f"{_rel(full)}: symlinked __pycache__ not followed")
                 continue
             keep.append(d)
-        dirnames[:] = keep
-        for fn in filenames:
+        # Sorted, so which files fall inside the caps - and so the verdict - does not
+        # depend on the filesystem's directory order (it differed between CI runners).
+        dirnames[:] = sorted(keep)
+        for fn in sorted(filenames):
             if not fn.lower().endswith(".pyc"):
                 continue
             full = os.path.join(root, fn)
