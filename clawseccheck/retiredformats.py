@@ -58,7 +58,7 @@ JS FIDELITY, each measured against the vendor and pinned by the battery:
   ``byChannel.*`` entry against ``queue`` / ``steer-backlog`` / ``steer+backlog``.
 
 THE BUILD WINDOW is ``ORACLE_MIN..ORACLE_MAX``. 2026.9.9's finder is a different, smaller
-function (about 17 families); 2026.10.1 to 2026.11.12 are the builds this port is validated on.
+function (about 17 families); 2026.10.1 to 2026.11.13 are the builds this port is validated on.
 2026.11.5 minified the bundle's local names (``retired`` became ``t``) and folded four channel
 loops into a ``checkEntryKeys`` helper; the paths, order, rules and message text did not change,
 and the battery regenerated on the installed 2026.11.6 equals the 2026.11.4 one on all 1,063
@@ -70,6 +70,7 @@ byte-identical to 2026.11.6's, and the battery regenerated on the installed 2026
 its statements did not: the same paths, rules, message and 98-word vocabulary. The battery
 regenerated on the installed 2026.11.12 equals the 2026.11.7 one on all 1,063 rows, and the
 finder digest is identical on the 2026.11.11 tarball and 2026.11.12 (C-811, 2026-11-30).
+2026.11.13 regenerates the same 1,063 rows with the same finder digest (2026-12-01).
 The finder bundle (``retired-config-formats-dWNTYZjK.mjs``) is byte-identical in the 2026.10.6, 2026.10.7,
 2026.10.8 and 2026.10.9 packages (sha256 2192176bb6624d69...), and the battery regenerated on 2026.10.9 equals the
 2026.10.6 one on all 1,063 rows, so the window rests on the 2026.10.6 differential for those builds.
@@ -96,7 +97,7 @@ from dataclasses import dataclass
 #: The window of builds this port was differentially validated on (first three components
 #: compared, so a correction release of a validated build stays inside it).
 ORACLE_MIN = (2026, 10, 1)
-ORACLE_MAX = (2026, 11, 12)
+ORACLE_MAX = (2026, 11, 13)
 
 #: The vendor's two ``bridgeVersion`` values, verbatim.
 BRIDGE_DEFAULT = "2026.9.5"
