@@ -17,7 +17,7 @@ from clawseccheck import harnessruntime as hr
 
 OLD, NEW, NEWEST = (2026, 11, 4), (2026, 11, 5), (2026, 11, 6)
 NEWER = (2026, 11, 7)  # C-810: the battery is unchanged on 2026.11.7
-NEWEST_READ = (2026, 11, 12)  # C-811: unchanged on 2026.11.11 and 2026.11.12
+NEWEST_READ = (2026, 11, 13)  # C-811: unchanged on 2026.11.11, 2026.11.12 and 2026.11.13
 
 
 def _cfg(model):

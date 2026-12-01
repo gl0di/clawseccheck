@@ -240,7 +240,9 @@ from .collector import agent_roster
 #: stamp moves, so the chain continues 11.7 = 11.11 = 11.12 (11.8-11.10 were never installed here
 #: and are inside the window by interpolation, as every unread build between two read ones is).
 ORACLE_MIN = (2026, 9, 5)
-ORACLE_MAX = (2026, 11, 12)
+#: Moved again to 2026.11.13 on 2026-12-01 (C-811 extended): the battery regenerated on the installed
+#: 2026.11.13 equals the 2026.11.12 one on all 779 rows; only its ``build`` stamp moves.
+ORACLE_MAX = (2026, 11, 13)
 
 #: C-804: from this build an OpenAI model id matching the vendor's pre-GPT-5 pattern no longer
 #: implies the Codex harness. The pattern is the vendor's, verbatim.
