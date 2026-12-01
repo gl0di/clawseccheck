@@ -13,7 +13,7 @@ import json
 from pathlib import Path
 
 from _c692oracle import call_vendor
-from _distgrounding import dist_file, require_dist
+from _distgrounding import dist_file, js_function_text, require_dist
 
 from clawseccheck.catalog import PASS, WARN
 from clawseccheck.checks import check_browser_executable_path, check_nodehost_workerruns_isolation
@@ -149,6 +149,39 @@ def test_vendor_chunks_operator_patterns_only_above_32_kib():
     # replace. 2026.11.5 minified the loop variable (``pattern`` -> ``a``; the module-level
     # ``builtInResolvedPatterns`` set keeps its name), so pin the guard by shape: the
     # built-in exclusion must sit in the condition that selects ``replacePatternBounded``.
-    assert re.search(
-        r"!builtInResolvedPatterns\.has\(\w+\)[^?;]*\?\s*replacePatternBounded\(", text), (
+    assert _builtins_excluded_from_chunked_replace(text), (
         "the built-in / operator split moved - re-check what the chunked replace covers")
+
+
+def _builtins_excluded_from_chunked_replace(text):
+    """True when the condition selecting ``replacePatternBounded`` excludes built-ins.
+
+    Up to 2026.11.12 the exclusion sat inline in that condition. 2026.11.13 moved the same
+    three tests (a RegExp, not built-in, not chunk-unsafe) into ``usesBoundedScan(e)`` and
+    calls it from the condition, so accept that spelling only when the called helper's own
+    body carries the built-in exclusion.
+    """
+    import re
+    if re.search(r"!builtInResolvedPatterns\.has\(\w+\)[^?;]*\?\s*replacePatternBounded\(", text):
+        return True
+    m = re.search(r"&&\s*(\w+)\(\w+\)\s*\?\s*replacePatternBounded\(", text)
+    if m is None:
+        return False
+    try:
+        helper = js_function_text(text, m.group(1))
+    except AssertionError:
+        return False
+    return "!builtInResolvedPatterns.has(" in helper
+
+
+def test_builtin_exclusion_reader_accepts_both_spellings_and_refuses_a_dropped_guard():
+    inline = "r=a instanceof RegExp&&!n?.fullContext&&!builtInResolvedPatterns.has(a)?replacePatternBounded(r,a,x):y(r,a)"
+    helper = ("function usesBoundedScan(e){return e instanceof RegExp&&!builtInResolvedPatterns.has(e)}"
+              "r=!n?.fullContext&&usesBoundedScan(a)?replacePatternBounded(r,a,x):y(r,a)")
+    dropped = ("function usesBoundedScan(e){return e instanceof RegExp}"
+               "r=!n?.fullContext&&usesBoundedScan(a)?replacePatternBounded(r,a,x):y(r,a)")
+    bare = "r=a instanceof RegExp?replacePatternBounded(r,a,x):y(r,a)"
+    assert _builtins_excluded_from_chunked_replace(inline)
+    assert _builtins_excluded_from_chunked_replace(helper)
+    assert not _builtins_excluded_from_chunked_replace(dropped)
+    assert not _builtins_excluded_from_chunked_replace(bare)
