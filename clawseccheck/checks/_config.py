@@ -5200,6 +5200,7 @@ _NODE_WORKER_DEFAULT_IMAGE_BY_BUILD = {
     (2026, 11, 7): "node:24.22.1-slim",
     (2026, 11, 11): "node:24.22.1-slim",
     (2026, 11, 12): "node:24.22.1-slim",
+    (2026, 11, 13): "node:24.22.1-slim",
 }
 
 
