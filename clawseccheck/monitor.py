@@ -156,7 +156,7 @@ from .monitordims import (  # noqa: F401  (re-export: `monitor` is the import si
     _merge_mcp_code_trees,
     _CODE_NAMES, _CODE_PRUNE_DIRS, _CODE_SUFFIXES, _CODE_TOTAL_MAX_BYTES,
     _CODE_TOTAL_MAX_FILES, _CODE_TREE_MAX_BYTES, _CODE_TREE_MAX_FILES, _ENTRY_INTERPRETERS,
-    _ENTRY_LEAD_SUBCOMMANDS, _ENTRY_VALUE_FLAGS, _NODE_NO_FILE, _PYTHON_CMD_RE,
+    _ENTRY_LEAD_SUBCOMMANDS, _ENTRY_VALUE_FLAGS, _NODE_NO_FILE, _PROJECT_MARKERS, _PYTHON_CMD_RE,
     _SYSTEM_BIN_ROOTS, _args_pkg_core, _code_tree, _file_tree, _is_broad_dir,
     _mcp_code_trees, _mcp_entry_file, _node_no_file, _python_no_file, _LAUNCHERS,
     _mcp_detail_sig,

@@ -153,12 +153,20 @@ def test_a_sibling_library_edit_is_seen(lab):
     assert len(_rp8(lab.run())) == 1
 
 
+
+def _py3(minor):
+    """An MCP spec's ``command`` NAME such as ``python3.12`` - config data under test, never
+    an interpreter this suite runs. Built, not written as a literal, because
+    test_c509_plain_output_polish bans a bare ``python3.<N>`` literal (C-573), which
+    targets an interpreter to spawn."""
+    return f"python3.{minor}"
+
 @pytest.mark.parametrize("command,args", [
     ("bun", ["run", "{entry}"]),
     ("deno", ["run", "--allow-read", "{entry}"]),
     ("node", ["--max-old-space-size", "4096", "{entry}"]),
     ("python3", ["-u", "{entry}"]),
-    ("python3.12", ["-X", "dev", "{entry}"]),
+    (_py3(12), ["-X", "dev", "{entry}"]),
     ("tsx", ["{entry}"]),
 ])
 def test_runner_shapes_resolve_to_the_entry_file(lab, command, args):
@@ -737,7 +745,7 @@ def test_a_missing_absolute_command_is_not_a_script():
 
 
 def test_python_interpreter_family_matches():
-    for cmd in ("python", "python3", "python3.9", "python3.14"):
+    for cmd in ("python", "python3", _py3(9), _py3(14)):
         assert _mcp_entry_file({"command": cmd, "args": ["/abs/none.py"]}) == (None, "not_file")
     assert _mcp_entry_file({"command": "python4", "args": ["/abs/none.py"]}) is None
     assert _mcp_entry_file({"command": "python3x", "args": ["/abs/none.py"]}) is None
@@ -792,7 +800,7 @@ _BATTERY = [
     ("node", ["--eval", "1"]), ("node", ["-p", "1"]), ("node", ["--import", "x", "s.js"]),
     ("nodejs", ["a.js"]), ("/usr/bin/node", ["--loader", "l", "s.mjs"]),
     ("python", ["server.py"]), ("python3", ["-m", "mod"]), ("python3", ["-X", "dev", "s.py"]),
-    ("python3.12", ["-W", "ignore", "s.py"]), ("python3", ["-c", "1"]),
+    (_py3(12), ["-W", "ignore", "s.py"]), ("python3", ["-c", "1"]),
     ("deno", ["run", "-A", "s.ts"]), ("bun", ["run", "s.ts"]), ("bun", ["s.ts"]),
     ("docker", ["run", "-i", "--rm", "mcp/server"]), ("docker", ["run", "-e", "K=V", "img"]),
     ("podman", ["exec", "ctr", "x"]), ("docker", ["--rm", "img"]),

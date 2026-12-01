@@ -498,7 +498,7 @@ def _file_tree(path: str) -> dict:
     except OSError:
         unreadable = 1
     fold = hashlib.sha256()
-    fold.update(name.encode("utf-8", "replace") + b"\x00" + mark.encode("ascii", "replace")
+    fold.update(name.encode("utf-8", "replace") + b"\x00" + mark.encode("utf-8")
                 + b"\n")
     return _code_tree("file", fold.hexdigest()[:32], complete, unreadable, None)
 

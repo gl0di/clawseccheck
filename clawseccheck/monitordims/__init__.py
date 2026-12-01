@@ -178,6 +178,7 @@ from ._mcp import (  # noqa: F401
     _ENTRY_LEAD_SUBCOMMANDS,
     _ENTRY_VALUE_FLAGS,
     _NODE_NO_FILE,
+    _PROJECT_MARKERS,
     _PYTHON_CMD_RE,
     _SYSTEM_BIN_ROOTS,
     _code_tree,
