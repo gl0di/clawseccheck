@@ -153,7 +153,14 @@ from .monitordims import (  # noqa: F401  (re-export: `monitor` is the import si
     _h,
     _has_memory_name,
     _human_reviews_a_miss,
+    _merge_mcp_code_trees,
+    _CODE_NAMES, _CODE_PRUNE_DIRS, _CODE_SUFFIXES, _CODE_TOTAL_MAX_BYTES,
+    _CODE_TOTAL_MAX_FILES, _CODE_TREE_MAX_BYTES, _CODE_TREE_MAX_FILES, _ENTRY_INTERPRETERS,
+    _ENTRY_LEAD_SUBCOMMANDS, _ENTRY_VALUE_FLAGS, _NODE_NO_FILE, _PYTHON_CMD_RE,
+    _SYSTEM_BIN_ROOTS, _args_pkg_core, _code_tree, _file_tree, _is_broad_dir,
+    _mcp_code_trees, _mcp_entry_file, _node_no_file, _python_no_file, _LAUNCHERS,
     _mcp_detail_sig,
+    _note_mcp_code,
     _mcp_observed_surfaces,
     _mcp_sig,
     _memory_injection_patterns,
@@ -744,6 +751,8 @@ def snapshot(ctx, findings, score, prev: "dict | None" = None,
         "plugins": _plugins_sig(ctx),
     }
     snap["memory_capped"] = sorted(_mem_capped)
+    # F-207 (RP8): per-server code fingerprints, merged into `mcp_detail` here only.
+    _merge_mcp_code_trees(snap, ctx, prev)
     # B-268: the skills frontier comes from the collector (which is where the cap lives).
     # `skills_capped` lists names present on disk but never read; `skills_frontier_partial`
     # says that list is itself incomplete, in which case diff() must not use it as a
@@ -1014,6 +1023,9 @@ def diff_with_notes(prev: dict | None, curr: dict, members_out: "dict | None" = 
     _skill_caps_unknown: set = set()
     _skill_ver_unknown: set = set()
     _mcp_pkg_unknown: set = set()
+    _mcp_code_no_prior: set = set()
+    _mcp_code_undetermined: set = set()
+    _mcp_code_capped: set = set()
     _mcp_tools_unknown: set = set()
     _mcp_surface_unknown: set = set()
     _chan_partial: set = set()
@@ -1412,7 +1424,7 @@ def diff_with_notes(prev: dict | None, curr: dict, members_out: "dict | None" = 
     # Only runs when BOTH snapshots carry the structured mcp_detail key (guarded so an
     # old snapshot without this key never produces spurious alerts after upgrade).
     _detail_pair = pair_or_note("mcp_detail", "What each tool server launches and asks for")
-    _diff_mcp_detail(_detail_pair, _mcp_pkg_unknown, _mcp_surface_unknown, _mcp_tools_unknown, _trajectory_alerts, alerts, compare_config)
+    _diff_mcp_detail(_detail_pair, _mcp_code_capped, _mcp_code_no_prior, _mcp_code_undetermined, _mcp_pkg_unknown, _mcp_surface_unknown, _mcp_tools_unknown, _trajectory_alerts, alerts, compare_config)
 
     _chan_pair = pair_or_note("channels", "The ways your agent can be contacted")
     _diff_channels(_chan_pair, _chan_partial, alerts, compare_config)
@@ -1527,6 +1539,7 @@ def diff_with_notes(prev: dict | None, curr: dict, members_out: "dict | None" = 
             f"your saved record predates that detail, so a swap under a trusted name "
             f"would not show.",
             _mcp_pkg_unknown)
+    _note_mcp_code(note_members, _mcp_code_capped, _mcp_code_undetermined, _mcp_code_no_prior)
     if _skill_caps_unknown:
         note_members(
             NOTE_NO_PRIOR_RECORD,

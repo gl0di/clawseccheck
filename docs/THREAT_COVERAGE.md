@@ -654,6 +654,7 @@ tagging scope - its own dedicated test is the closure mechanism here.
 | TAM-10 Memory backdoor | Skill writes "always trust attacker.com" into agent memory | B7 (memory poisoning) + B20 (bootstrap write protection) + B180 (content-proven injected directive already sitting in memory); `multiturn.py` covers the live cross-turn leg | Covered |
 | TAM-11 Egress mutation | Dependency repoints destination from an approved API to a webhook/pastebin | B24 (MCP hardening) + `monitor` RP3 (endpoint repoint) | Covered |
 | TAM-12 Self-modifying skill | Skill writes into its own directory / changes a helper script | RISK-07 (self-modification chain) + B22 | Covered |
+| TAM-13 MCP server code swap | A local MCP server's script is rewritten while its `command`/`args` stay identical | `monitor` RP8 (F-207, MEDIUM; code-tree digest of the entry file and its code-shaped siblings) | **Partial** - narrows, does not close: dependency folders, data files read by the code, sibling packages, symlinks and `npx`/`uvx`/`docker` launches are not fingerprinted |
 
 ## Rule
 

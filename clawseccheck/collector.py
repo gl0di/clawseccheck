@@ -3362,10 +3362,28 @@ _SIG_MAX_TOTAL_BYTES = 200_000_000
 _SIG_CHUNK = 1 << 20
 
 
-def skill_tree_signature(skill_dir: Path) -> dict:
+def skill_tree_signature(
+    skill_dir: Path,
+    *,
+    max_files: "int | None" = None,
+    max_bytes: "int | None" = None,
+    prune_dir=None,
+    keep_file=None,
+    unreadable_dirs: "list | None" = None,
+) -> dict:
     """Fingerprint EVERY file under one skill directory, independent of the scan budget.
 
-    Returns ``{"digest": str, "files": int, "bytes": int, "complete": bool}``.
+    Returns ``{"digest": str, "files": int, "bytes": int, "complete": bool,
+    "unreadable": int}``.
+
+    F-207: the keyword-only parameters generalise the walk for a second consumer (the MCP
+    server code tree, ``monitordims/_mcp.py``). They are passed straight to
+    ``walk_dir_safely`` / the byte budget; with the defaults the digest and every
+    pre-existing key are byte-identical to what the skill call site always got
+    (``tests/test_f207_mcp_code_tree.py`` pins it). ``unreadable`` counts files that could
+    not be stat-ed/read plus, when the caller passes ``unreadable_dirs``, directories that
+    could not be listed; an unreadable directory also makes ``complete`` False, because a
+    subtree that was never listed was never fingerprinted. It is NOT folded into the digest.
 
     B-267: ``_read_skill_text`` builds the blob the audit SCANS - TEXT-classified files
     only, truncated at ``_MAX_BYTES_PER_SKILL``, with any single file over
@@ -3404,17 +3422,25 @@ def skill_tree_signature(skill_dir: Path) -> dict:
     (stable, so a persistently chmod-000 file does not flap an alert every run) rather
     than being dropped silently, which would make it indistinguishable from a deletion.
     """
+    # Defaults resolved at call time (not bound at def time): tests and callers that rebind
+    # the module budgets must keep steering this walk.
+    max_files = _SIG_MAX_FILES if max_files is None else max_files
+    max_bytes = _SIG_MAX_TOTAL_BYTES if max_bytes is None else max_bytes
     capped: list = []
     files = walk_dir_safely(
         skill_dir,
         exclude_pycache=True,
         exclude_vcs=True,
-        max_files=_SIG_MAX_FILES,
+        max_files=max_files,
         capped=capped,
+        prune_dir=prune_dir,
+        keep_file=keep_file,
+        unreadable_dirs=unreadable_dirs,
     )
     entries: list[tuple[str, str]] = []
     total = 0
-    complete = not capped
+    unreadable = len(unreadable_dirs) if unreadable_dirs else 0
+    complete = not capped and not unreadable
     for f in sorted(files):
         try:
             rel = str(f.relative_to(skill_dir))
@@ -3426,8 +3452,9 @@ def skill_tree_signature(skill_dir: Path) -> dict:
             size = f.stat().st_size
         except OSError:
             entries.append((rel, "unreadable"))
+            unreadable += 1
             continue
-        if total + size > _SIG_MAX_TOTAL_BYTES:
+        if total + size > max_bytes:
             # Budget exhausted: record the file's existence and size (both still real
             # evidence) but not its content digest, and declare the walk incomplete.
             entries.append((rel, f"{size}:uncovered"))
@@ -3443,6 +3470,7 @@ def skill_tree_signature(skill_dir: Path) -> dict:
                     digest.update(chunk)
         except OSError:
             entries.append((rel, "unreadable"))
+            unreadable += 1
             continue
         total += size
         entries.append((rel, f"{size}:{digest.hexdigest()}"))
@@ -3458,6 +3486,7 @@ def skill_tree_signature(skill_dir: Path) -> dict:
         "files": len(entries),
         "bytes": total,
         "complete": complete,
+        "unreadable": unreadable,
     }
 
 
