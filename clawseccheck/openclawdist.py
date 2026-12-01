@@ -479,7 +479,11 @@ def self_reported_version(config: "dict | None") -> str:
 # 2026.11.11) and the citation baseline were re-grounded on the installed 11.12, the B391 rows
 # for 11.11 and 11.12 added, both windowed ports re-validated with unchanged batteries, and the
 # tool-grant tables gained skill_library (2026.11.11's split from skill_workshop).
-GROUNDED_MAX_VERSION: "tuple[int, int, int]" = (2026, 11, 12)
+# Raised to 2026.11.13 on 2026-12-01 (C-811 extended): config schema, state schema and Doctor
+# migrations identical to 11.12; snapshots and citations re-stamped, the B391 row added, both
+# windowed ports re-validated with unchanged batteries, and the redaction-split pin taught the
+# usesBoundedScan helper 11.13 extracted.
+GROUNDED_MAX_VERSION: "tuple[int, int, int]" = (2026, 11, 13)
 
 
 def grounding_gap(installed_version: "str | None"):
