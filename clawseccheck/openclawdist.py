@@ -483,7 +483,11 @@ def self_reported_version(config: "dict | None") -> str:
 # migrations identical to 11.12; snapshots and citations re-stamped, the B391 row added, both
 # windowed ports re-validated with unchanged batteries, and the redaction-split pin taught the
 # usesBoundedScan helper 11.13 extracted.
-GROUNDED_MAX_VERSION: "tuple[int, int, int]" = (2026, 11, 13)
+# Raised to 2026.12.1 on 2026-12-02: 17 config paths added and none removed (none of them read by a
+# check), one state column added to a table no reader selects (state schema v41), Doctor
+# migrations identical; snapshots and citations re-stamped, the B391 row added, both windowed
+# ports re-validated with unchanged batteries.
+GROUNDED_MAX_VERSION: "tuple[int, int, int]" = (2026, 12, 1)
 
 
 def grounding_gap(installed_version: "str | None"):
