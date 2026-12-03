@@ -26,7 +26,13 @@ import subprocess
 from pathlib import Path
 
 import pytest
-from _distgrounding import dist_file, require_dist
+from _distgrounding import (
+    _js_matching,
+    declaration_regex,
+    dist_file,
+    js_is_top_level,
+    require_dist,
+)
 from test_b700_version_aware_advice import RETIRED_IN_2026_8_1, RETIRED_IN_2026_9_3
 
 import clawseccheck.checks as C
@@ -577,7 +583,9 @@ _STARTUP_REPAIR_SYMBOLS = ("resolveStartupConfigSnapshot", "isStartupConfigRepai
 #: It was `admitAutomaticConfigRepairSnapshot` through 2026.9.9 and is
 #: `canPlanAutomaticConfigRepair` from 2026.10.1 (renamed; the include clauses are unchanged).
 _CONTROL_SYMBOL = "canPlanAutomaticConfigRepair"
-_REPAIR_CONSUMER_RE = re.compile(rb'from "\./(automatic-config-repair-[A-Za-z0-9_-]+)\.mjs"')
+#: C-811: ``from "./x.mjs"`` (spaced) or ``from"./x.mjs"`` (the 2026.11.11 minified dist).
+_REPAIR_CONSUMER_RE = re.compile(
+    rb'from\s*["\'](?:\./)(automatic-config-repair-[A-Za-z0-9_-]+)\.mjs["\']')
 
 
 def _bundle_family(path: Path) -> str:
@@ -623,12 +631,16 @@ def test_startup_no_longer_carries_the_automatic_config_repair():
 #: C-805: matched by SHAPE, not by local names - 2026.11.5 minified `snapshot` to a single
 #: letter (`const u = await readGuardedGatewayRunConfig(e); ... lastGuardedGatewayRunSnapshot
 #: = u; return true;`, pre-bootstrap-*.mjs on 2026.11.6). The back-reference keeps it one value.
+#: C-811: whitespace-agnostic, because 2026.11.11 ships the dist minified
+#: (``const u=await readGuardedGatewayRunConfig(e);if(!u)return false;if(!u.valid){
+#: lastGuardedGatewayRunSnapshot=u;return true}``) -- the last ``;`` before ``}`` is dropped
+#: there, which JS's automatic semicolon insertion makes the same statement.
 _INVALID_SNAPSHOT_BRANCH_RE = re.compile(
-    r"const ([A-Za-z_$][\w$]*) = await readGuardedGatewayRunConfig\([A-Za-z_$][\w$]*\);\s*"
-    r"if \(!\1\) return false;\s*"
-    r"if \(!\1\.valid\) \{\s*"
-    r"lastGuardedGatewayRunSnapshot = \1;\s*"
-    r"return true;\s*\}"
+    r"const\s+([A-Za-z_$][\w$]*)\s*=\s*await\s+readGuardedGatewayRunConfig\(\s*[A-Za-z_$][\w$]*\s*\)\s*;\s*"
+    r"if\s*\(\s*!\1\s*\)\s*return\s+false\s*;\s*"
+    r"if\s*\(\s*!\1\.valid\s*\)\s*\{\s*"
+    r"lastGuardedGatewayRunSnapshot\s*=\s*\1\s*;\s*"
+    r"return\s+true\s*;?\s*\}"
 )
 
 
@@ -653,6 +665,31 @@ def test_the_invalid_snapshot_branch_shape_bites_on_a_repair_call():
                              "snapshot = await resolveStartupConfigSnapshot(snapshot);")
     assert _INVALID_SNAPSHOT_BRANCH_RE.search(plain)
     assert not _INVALID_SNAPSHOT_BRANCH_RE.search(repaired)
+    # C-811: the minified spelling matches, and still bites on the same repair call
+    mini = ("const u=await readGuardedGatewayRunConfig(e);if(!u)return false;"
+            "if(!u.valid){lastGuardedGatewayRunSnapshot=u;return true}o({a:1});")
+    assert _INVALID_SNAPSHOT_BRANCH_RE.search(mini)
+    assert not _INVALID_SNAPSHOT_BRANCH_RE.search(
+        mini.replace("lastGuardedGatewayRunSnapshot=u;", "u=await resolveStartupConfigSnapshot(u);"))
+    # ...and the back-reference still ties the three uses to ONE value
+    assert not _INVALID_SNAPSHOT_BRANCH_RE.search(mini.replace("lastGuardedGatewayRunSnapshot=u",
+                                                               "lastGuardedGatewayRunSnapshot=v"))
+
+
+#: C-811: either spelling (``if(!i.snapshot.valid)return result(i);`` on 2026.11.11).
+_PREFLIGHT_EARLY_RETURN_RE = re.compile(
+    r"if\s*\(\s*!([A-Za-z_$][\w$]*)\.snapshot\.valid\s*\)\s*return\s+result\(\s*\1\s*\)\s*;?")
+
+
+def test_the_preflight_early_return_shape_bites():
+    """Control for the shape above, both spellings: a returned value other than the read, or
+    a different predicate, must not match."""
+    for text in ("if (!read.snapshot.valid) return result(read);",
+                 "if(!i.snapshot.valid)return result(i);"):
+        assert _PREFLIGHT_EARLY_RETURN_RE.search(text), text
+    for text in ("if(!i.snapshot.valid)return result(j);", "if(!i.snapshot.valid)return;",
+                 "if(i.snapshot.valid)return result(i);"):
+        assert not _PREFLIGHT_EARLY_RETURN_RE.search(text), text
 
 
 def test_the_startup_preflight_leaves_an_invalid_snapshot_to_doctor():
@@ -662,7 +699,7 @@ def test_the_startup_preflight_leaves_an_invalid_snapshot_to_doctor():
     # gateway mode: an invalid read is returned as read, before any state preparation or
     # recovery. C-805: by shape - 2026.11.5 renamed `read` and dropped the comment that used
     # to say so ("legacy imports and repair receipts belong to Doctor").
-    early = re.search(r"if \(!([A-Za-z_$][\w$]*)\.snapshot\.valid\) return result\(\1\);", text)
+    early = _PREFLIGHT_EARLY_RETURN_RE.search(text)
     assert early, f"{path.name}: the invalid-snapshot early return moved"
     for later in ("recovery.apply(", "migration-lease"):
         pos = text.find(later)
@@ -696,17 +733,96 @@ def test_automatic_repair_gate_still_declines_on_include_present():
     text = path.read_text(encoding="utf-8", errors="replace")
     # C-805: by shape - 2026.11.5 minified `snapshot` and added a second parameter
     # (`canPlanAutomaticConfigRepair(e, t = false)`); the include clauses are unchanged.
-    gate = re.search(
-        r"function canPlanAutomaticConfigRepair\(([A-Za-z_$][\w$]*)(?:, [^)]*)?\) \{(.*?)\n\}",
-        text, re.S)
-    assert gate, f"{path.name}: the gate's declaration moved"
-    var, body = gate.group(1), gate.group(2)
-    assert f"({var}.includedPaths?.length ?? 0) === 0" in body
-    assert f"!containsConfigIncludeDirective({var}.parsed)" in body
+    # C-811: read through the format-agnostic function reader (2026.11.11 is minified).
+    var, body = _gate_param_and_body(text, "canPlanAutomaticConfigRepair")
+    assert var, f"{path.name}: the gate's declaration moved"
+    assert _code_in(f"({var}.includedPaths?.length ?? 0) === 0", body)
+    assert _code_in(f"!containsConfigIncludeDirective({var}.parsed)", body)
     # ...and the planner still asks it before doing anything
-    assert re.search(
-        r"function planConfigRepair\(.*?\) \{\s*if \(!canPlanAutomaticConfigRepair\([^)]*\)\) return null;",
-        text, re.S), f"{path.name}: planConfigRepair no longer gates on the include check"
+    assert _plans_only_through_the_gate(text), (
+        f"{path.name}: planConfigRepair no longer gates on the include check")
+
+
+def _squash(code: str) -> str:
+    return re.sub(r"\s+", "", code)
+
+
+def _code_in(fragment: str, code: str) -> bool:
+    """Whether the code *fragment* occurs in *code*, whitespace ignored on both sides (the
+    spaced and the minified dist differ only in whitespace for these fragments)."""
+    return _squash(fragment) in _squash(code)
+
+
+def _any_function_text(text: str, name: str) -> str:
+    """The ONE top-level ``function name(`` OR ``async function name(`` in *text*, either dist
+    spelling. :func:`_distgrounding.js_function_text` reads plain declarations only, and
+    ``planConfigRepair`` is ``async`` (the old ``function planConfigRepair\\(`` regex matched it
+    as a substring). Zero or several declarations, across both forms, is an AssertionError."""
+    hits = []
+    for decl in (f"function {name}(", f"async function {name}("):
+        for m in declaration_regex(decl).finditer(text):
+            start = m.start() + len(m.group(0)) - len(m.group(0).lstrip())
+            if js_is_top_level(text, start):
+                hits.append((start, m.end() - 1))
+    assert len(hits) == 1, f"{len(hits)} top-level declarations of {name} -- needs exactly one"
+    start, params_open = hits[0]
+    body_open = _js_matching(text, params_open) + 1
+    while text[body_open].isspace():
+        body_open += 1
+    assert text[body_open] == "{", f"{name}: no body after its parameters"
+    return text[start:_js_matching(text, body_open) + 1]
+
+
+def _gate_param_and_body(text: str, name: str) -> "tuple[str | None, str]":
+    """(first parameter name, body text) of the ONE top-level ``[async] function name(...)``."""
+    fn = _any_function_text(text, name)
+    open_ = fn.index("(")
+    close = _js_matching(fn, open_)
+    m = re.match(r"\s*([A-Za-z_$][\w$]*)\s*(?:=[^,]*)?(?:,|$)", fn[open_ + 1:close])
+    return (m.group(1) if m else None), fn[close + 1:]
+
+
+def _plans_only_through_the_gate(text: str) -> bool:
+    """``planConfigRepair``'s FIRST statement returns null unless the gate admits."""
+    _var, body = _gate_param_and_body(text, "planConfigRepair")
+    return re.match(r"\s*\{\s*if\s*\(\s*!canPlanAutomaticConfigRepair\([^)]*\)\s*\)"
+                    r"\s*return\s+null\s*;", body) is not None
+
+
+def test_the_repair_gate_readers_bite_in_both_spellings():
+    """Controls for the gate readers: each spelling passes, and dropping the include clause
+    or moving the gate below the planner's first statement fails."""
+    spaced = ("function canPlanAutomaticConfigRepair(snapshot, force = false) {\n"
+              "\treturn snapshot.exists && (snapshot.includedPaths?.length ?? 0) === 0 "
+              "&& !containsConfigIncludeDirective(snapshot.parsed);\n}\n"
+              "function planConfigRepair(snapshot, opts) {\n"
+              "\tif (!canPlanAutomaticConfigRepair(snapshot)) return null;\n\treturn 1;\n}\n")
+    mini = ("function canPlanAutomaticConfigRepair(e,t=false){return e.exists&&"
+            "(e.includedPaths?.length??0)===0&&!containsConfigIncludeDirective(e.parsed)}"
+            "async function planConfigRepair(e,{a:t},i){if(!canPlanAutomaticConfigRepair(e,i))"
+            "return null;return 1}")
+    for text in (spaced, mini):
+        var, body = _gate_param_and_body(text, "canPlanAutomaticConfigRepair")
+        assert _code_in(f"({var}.includedPaths?.length ?? 0) === 0", body)
+        assert _code_in(f"!containsConfigIncludeDirective({var}.parsed)", body)
+        assert _plans_only_through_the_gate(text)
+    var, body = _gate_param_and_body(mini.replace("&&!containsConfigIncludeDirective(e.parsed)", ""),
+                                     "canPlanAutomaticConfigRepair")
+    assert not _code_in(f"!containsConfigIncludeDirective({var}.parsed)", body)
+    assert not _plans_only_through_the_gate(
+        mini.replace("{if(!canPlanAutomaticConfigRepair(e,i))return null;return 1}",
+                     "{const x=1;if(!canPlanAutomaticConfigRepair(e,i))return null;return 1}"))
+    with pytest.raises(AssertionError):
+        _gate_param_and_body(mini.replace("function canPlanAutomaticConfigRepair",
+                                          "function canPlanAutomaticRepair"),
+                             "canPlanAutomaticConfigRepair")
+    # a second declaration (plain + async) is a coin toss, not a pick
+    with pytest.raises(AssertionError):
+        _any_function_text(mini + "function planConfigRepair(e){return 0}", "planConfigRepair")
+    # a NESTED declaration is not the top-level one
+    with pytest.raises(AssertionError):
+        _any_function_text("function outer(){async function planConfigRepair(e){}}",
+                           "planConfigRepair")
 
 
 def test_startup_wiring_matches_the_removal_constant():

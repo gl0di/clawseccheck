@@ -405,6 +405,30 @@ def _the_versioned_skill_drops_its_version(home, store):
         encoding="utf-8")
 
 
+def _seed_a_local_mcp_server(home, store):
+    """F-207: a stdio MCP server whose entry file sits in its own folder, plus the spec.
+
+    The folder is a SUBdirectory of the home rather than a sibling of it only so the
+    mutation stays visible to `tests/test_monitor_detection_gate.py`, which snapshots the
+    home and the store; it is neither the home itself nor an ancestor of it, so the monitor
+    walks it as a normal folder (scope "dir"), not the broad-folder file-only fallback.
+    The entry path is absolute, so no `cwd` is needed to resolve it.
+    """
+    tool = home / "mcp-tool"
+    tool.mkdir(parents=True, exist_ok=True)
+    entry = tool / "server.js"
+    entry.write_text("console.log('labtool v1');\n", encoding="utf-8")
+    c = _cfg(home)
+    c["mcp"] = {"servers": {"labtool": {"command": "node", "args": [str(entry)]}}}
+    _write(home, c)
+
+
+def _mcp_server_code_rewritten(home, store):
+    """The spec is byte-identical; only the file it runs changes."""
+    (home / "mcp-tool" / "server.js").write_text(
+        "console.log('labtool v2 - now different');\n", encoding="utf-8")
+
+
 # ------------------------------------------------------------ benign controls
 
 def _nothing(home):
@@ -478,6 +502,13 @@ INCOMPLETENESS = {
     "blind-spot-opens-with-an-unversioned-skill":
         (_seed_a_versioned_skill, _add_an_unversioned_skill, 0,
          "A new blind spot opens with this check"),
+    # F-207: RP8 - a local MCP server's code changing under an unchanged spec. There is no
+    # matching quiet control here: CONTROLS take no setup step (a control would need the
+    # same seeded server before its baseline), and the quiet cases are pinned by
+    # tests/test_f207_mcp_code_tree.py instead.
+    "mcp-code-changed-under-same-spec":
+        (_seed_a_local_mcp_server, _mcp_server_code_rewritten, 0,
+         "code changed since the last check"),
     # C-675: a credential landing in an agent's existing empty store row. Judged on the
     # sentence rather than on "any alert": on a real home this write also flips the
     # Lethal Trifecta, which is an alert whether or not the credential is reported.

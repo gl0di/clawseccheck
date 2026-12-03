@@ -19,10 +19,11 @@ from __future__ import annotations
 
 import copy
 import json
+import re
 import subprocess
 
 import pytest
-from _distgrounding import require_dist
+from _distgrounding import _js_matching, _js_split_top, require_dist
 
 import _harnessoracle as oracle
 from clawseccheck import harnessruntime as hr
@@ -158,7 +159,6 @@ def test_the_legacy_codex_provider_set_is_every_codex_entry_in_the_vendors_table
     GAINS a codex alias not on the list would slip past it. Read both table literals out of the
     dist source and require the port's set to equal their union (codex runtime only): a new alias
     the vendor migrates onto Codex turns this red, naming the provider."""
-    import re
     require_dist()
     from _distgrounding import dist_file
     a = dist_file("legacy-codex-provider-*.mjs", symbol="LEGACY_CODEX_PROVIDER_IDS",
@@ -167,24 +167,48 @@ def test_the_legacy_codex_provider_set_is_every_codex_entry_in_the_vendors_table
                   contains="const LEGACY_RUNTIME_MODEL_PROVIDER_ALIASES")
     text_a = a.read_text(encoding="utf-8", errors="replace")
     text_b = b.read_text(encoding="utf-8", errors="replace")
-    ids = re.search(r"const LEGACY_CODEX_PROVIDER_IDS\s*=\s*(?:/\*.*?\*/\s*)?new Set\(\[(.*?)\]\)",
+    # C-811: read both literals by STRUCTURE (bracket matching, any string quoting), not by
+    # the spaced layout -- 2026.11.11 minified the dist: ``=new Set([`codex`,...])`` and
+    # ``[{legacyProvider:`codex`,...},...]`` on one line, every string a template.
+    ids = re.search(r"const LEGACY_CODEX_PROVIDER_IDS\s*=\s*(?:/\*.*?\*/\s*)?new Set\(\[",
                     text_a, re.S)
     assert ids, "LEGACY_CODEX_PROVIDER_IDS no longer has the literal shape this test reads"
-    vendor = {v.lower() for v in re.findall(r'"([^"]+)"', ids.group(1))}
-    start = text_b.index("const LEGACY_RUNTIME_MODEL_PROVIDER_ALIASES")
-    table = text_b[start:text_b.index("];", start)]
-    entries = re.findall(r"\{[^{}]*\}", table)
+    id_items = _js_split_top(text_a[ids.end():_js_matching(text_a, ids.end() - 1)])
+    vendor = {_js_string_value(v, "LEGACY_CODEX_PROVIDER_IDS").lower() for v in id_items}
+    assert vendor, "LEGACY_CODEX_PROVIDER_IDS is empty -- the literal shape read here moved"
+    head = re.search(r"const LEGACY_RUNTIME_MODEL_PROVIDER_ALIASES\s*=\s*\[", text_b)
+    assert head, "LEGACY_RUNTIME_MODEL_PROVIDER_ALIASES no longer has the literal shape read here"
+    entries = _js_split_top(text_b[head.end():_js_matching(text_b, head.end() - 1)])
     assert entries, "LEGACY_RUNTIME_MODEL_PROVIDER_ALIASES no longer has the literal shape read here"
     for entry in entries:
-        legacy = re.search(r'legacyProvider:\s*"([^"]+)"', entry)
-        runtime = re.search(r'runtime:\s*"([^"]+)"', entry)
-        assert legacy and runtime, entry
-        if runtime.group(1) == "codex":
-            vendor.add(legacy.group(1).lower())
+        assert entry.startswith("{") and entry.endswith("}"), entry
+        fields = dict(_js_split_key(f) for f in _js_split_top(entry[1:-1]))
+        assert "legacyProvider" in fields and "runtime" in fields, entry
+        if _js_string_value(fields["runtime"], entry) == "codex":
+            vendor.add(_js_string_value(fields["legacyProvider"], entry).lower())
     assert vendor == set(hr._LEGACY_CODEX_PROVIDERS), (
         f"the vendor migrates {sorted(vendor)} onto the Codex harness; the port refuses "
         f"{sorted(hr._LEGACY_CODEX_PROVIDERS)} -- add the missing spelling to "
         f"harnessruntime._LEGACY_CODEX_PROVIDERS")
+
+
+_JS_PLAIN_STRING_RE = re.compile(r'"([^"\\]*)"|\'([^\'\\]*)\'|`([^`\\$]*)`')
+
+
+def _js_string_value(src: str, where: str) -> str:
+    """The value of *src* if it is exactly ONE plain JS string literal in any quoting
+    (``"v"``, ``'v'`` or a template without ``${}``); anything else -- an identifier, a call,
+    an interpolated template -- is an AssertionError naming *where*, never a guess."""
+    m = _JS_PLAIN_STRING_RE.fullmatch(src.strip())
+    assert m, f"{where}: expected a plain string literal, found {src.strip()[:80]!r}"
+    return next(g for g in m.groups() if g is not None)
+
+
+def _js_split_key(field: str) -> "tuple[str, str]":
+    """``("key", "value source")`` for one ``key: value`` property of an object literal."""
+    m = re.fullmatch(r"([A-Za-z_$][\w$]*)\s*:\s*(.+)", field.strip(), re.S)
+    assert m, f"not a plain key: value property: {field.strip()[:80]!r}"
+    return m.group(1), m.group(2)
 
 
 def test_a_picker_runtime_is_counted_by_the_live_collector_and_never_a_no():

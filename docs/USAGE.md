@@ -663,6 +663,21 @@ something different. This tool-surface source is entirely optional: a host with 
 evidence simply gets no such comparison (never treated as a change, and the source becoming
 available for the first time is never itself reported as drift).
 
+**MCP server code that changes under an unchanged launch spec.** A local MCP server started as
+`node server.js` or `python server.py` keeps the same `command` and `args` while the script it
+runs is rewritten. `--monitor` therefore also fingerprints the code files of each local stdio
+server (the entry file and the code-shaped files beside it: source files, `package.json` and
+similar manifests, and scripts with a `#!` line) and raises a MEDIUM alert when that fingerprint
+moves although the launch spec did not. MEDIUM is a ceiling: an ordinary upgrade or rebuild changes
+the files too, so the alert asks for a re-review and does not accuse. Only digests are stored, never
+paths or file contents, and a baseline recorded before this signal existed, or a server whose
+code could not be located, is reported as a note, never as a change. What it does not see: code
+under `node_modules`, virtual environments and other dependency or cache folders, data files the
+server reads and evaluates, sibling packages outside the entry file's folder, symlinked files,
+`npx`/`uvx`/`docker` launches (their code is fetched at start time) and remote URL endpoints.
+A folder with no project marker (`package.json`, `pyproject.toml`, ...) or one that is too broad
+(`/`, your home directory) is not walked: only the entry file itself is fingerprinted.
+
 **What the agent has been doing, not just how it is set up.** Everything above compares
 *configuration*. A scheduled run now also replays your agent's own recorded activity through the
 same detectors `--behavioral` uses (an observed ingress->sensitive->egress sequence, a fail-fail-
@@ -1136,6 +1151,13 @@ IDS. Disclosed here so they are a known trade-off, not a surprise:
   symlink-and-`~`-expanded path, so the same home reached by two different spellings is never
   treated as a mismatch. A baseline saved before this check existed degrades to "unverified" on
   its first run afterward (disclosed, not silently trusted) rather than being blocked.
+- **A first `--monitor` run needs an OpenClaw setup to take a baseline of.** When no baseline
+  exists yet and `--home` holds no `openclaw.json` (or legacy `clawdbot.json`) - it is missing,
+  empty, or simply the wrong directory, such as `~` instead of `~/.openclaw` - the run is
+  refused (`MONITORING NOT ESTABLISHED`, exit 1, with or without `--exit-code`) and nothing is
+  written, so a scheduled job pointed at the wrong place fails instead of staying green while
+  watching nothing. Once a baseline exists, a config that later disappears is drift, not a
+  refusal: it is journaled as a HIGH alert and the last known-good values are kept.
 - Also worth knowing: `--state`/`--events`/`--history`'s containing directory is created `0700`
   (owner-only) the first time any of them is written (`safeio.secure_dir`) - a silent side effect
   outside the target file itself, with no message printed, from a tool that otherwise promises

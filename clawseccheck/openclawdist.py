@@ -465,7 +465,29 @@ def self_reported_version(config: "dict | None") -> str:
 # stamp (167 paths), state schema 36 with 135 vendor tables, the DM-policy manifest moved no
 # channel, the default-diff oracle flipped nothing (both controls run), the fleet gate shows no
 # new FAIL, and the one advisory published since (GHSA-pw3x-g8v8-fvj2) is in B33 (B-1114).
-GROUNDED_MAX_VERSION: "tuple[int, int, int]" = (2026, 11, 6)
+# Raised to 2026.11.7 on 2026-11-23 (C-810), over 2026.11.6: the schema snapshot (167 paths), the
+# state snapshot (schema 36, 135 vendor tables) and the citation baseline are re-grounded on the
+# installed 11.7 with only stamps and bundle names moving, the B391 worker image row is added, and
+# both windowed ports (the retired-format finder, the Codex-harness runtime) regenerate their
+# batteries unchanged, so their windows now end at 2026.11.7.
+# The same day's triage (workspace docs/research/openclaw-11.7-triage-2026-11-23.md) found no new
+# advisory, a +0/-0 config schema, default-diff 67 unchanged / 0 flipped / 141 unlocatable with both
+# controls passing, and the real-fleet FP gate clean (no new FAIL).
+# Raised to 2026.11.12 on 2026-11-30 (C-811), over 2026.11.7. 2026.11.11 shipped a minified dist,
+# so the test-side dist readers were ported first (both spellings, pinned both ways). Then the
+# config snapshot (167 paths), the state snapshot (schema 40, 137 vendor tables: +2 from
+# 2026.11.11) and the citation baseline were re-grounded on the installed 11.12, the B391 rows
+# for 11.11 and 11.12 added, both windowed ports re-validated with unchanged batteries, and the
+# tool-grant tables gained skill_library (2026.11.11's split from skill_workshop).
+# Raised to 2026.11.13 on 2026-12-01 (C-811 extended): config schema, state schema and Doctor
+# migrations identical to 11.12; snapshots and citations re-stamped, the B391 row added, both
+# windowed ports re-validated with unchanged batteries, and the redaction-split pin taught the
+# usesBoundedScan helper 11.13 extracted.
+# Raised to 2026.12.1 on 2026-12-02: 17 config paths added and none removed (none of them read by a
+# check), one state column added to a table no reader selects (state schema v41), Doctor
+# migrations identical; snapshots and citations re-stamped, the B391 row added, both windowed
+# ports re-validated with unchanged batteries.
+GROUNDED_MAX_VERSION: "tuple[int, int, int]" = (2026, 12, 1)
 
 
 def grounding_gap(installed_version: "str | None"):

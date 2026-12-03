@@ -31,7 +31,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-from _distgrounding import dist_file
+from _distgrounding import declaration_regex, dist_declaring
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 PKG = REPO_ROOT / "clawseccheck"
@@ -95,15 +95,25 @@ def test_the_shipped_table_matches_the_installed_dist():
     `zod-schema.agent-runtime-C02vY4RT.js` in a `skipif`, and 2026.9.1 rotated it away, so
     this test was skipping on a machine that HAS the dist while blaming a missing install.
     Anchored on `ToolExecBaseShape` now — the thing it actually reads."""
-    src = dist_file("zod-schema.agent-runtime-*.js", symbol="ToolExecBaseShape",
-                    contains="const ToolExecBaseShape = {").read_text(
+    # C-811: located by its top-level DECLARATION in either dist spelling (the minified
+    # 2026.11.11 dist writes `const ToolExecBaseShape={`), in exactly one bundle.
+    decl = "const ToolExecBaseShape = {"
+    src = dist_declaring(decl, symbol="ToolExecBaseShape").read_text(
         encoding="utf-8", errors="replace")
-    i = src.index("const ToolExecBaseShape = {")
+    i = declaration_regex(decl).search(src).start()
     window = src[i:i + 900]
     for field, shipped in _VALID.items():
-        m = re.search(field + r"\s*:\s*_enum\(\[([^\]]+)\]\)", window)
+        m = re.search(field + r"\s*:\s*_enum\(\s*\[([^\]]+)\]\s*\)", window)
+        if m is None:
+            # 2026.11.11 hoisted `mode`'s enum into a named top-level schema
+            # (`mode:ExecModeSchema.optional()` + `const ExecModeSchema=_enum([...])`): follow
+            # the ONE identifier to its own declaration in the same bundle, never a guess.
+            named = re.search(field + r"\s*:\s*([A-Za-z_$][\w$]*)\.optional\(\)", window)
+            if named:
+                m = re.search(declaration_regex(f"const {named.group(1)} = _enum(").pattern
+                              + r"\s*\[([^\]]+)\]\s*\)", src, re.M)
         assert m, f"the dist no longer declares an enum for tools.exec.{field}"
-        real = set(re.findall(r'"([a-z-]+)"', m.group(1)))
+        real = set(re.findall(r"""["'`]([a-z-]+)["'`]""", m.group(1)))
         assert real == shipped, (
             f"tools.exec.{field}: shipped table {sorted(shipped)} != dist {sorted(real)}"
         )

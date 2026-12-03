@@ -184,6 +184,11 @@ def test_enabled_with_unrecognized_isolation_value_warns():
 #   2026.11.4             node:24.22.1-slim   (installed dist, read 2026-11-16)
 #   2026.11.5             node:24.22.1-slim   (installed dist, read 2026-11-18)
 #   2026.11.6             node:24.22.1-slim   (installed dist, read 2026-11-20)
+#   2026.11.7             node:24.22.1-slim   (installed dist, read 2026-11-23)
+#   2026.11.11            node:24.22.1-slim   (npm tarball dist, read 2026-11-30)
+#   2026.11.12            node:24.22.1-slim   (installed dist, read 2026-11-30)
+#   2026.11.13            node:24.22.1-slim   (installed dist, read 2026-12-01)
+#   2026.12.1             node:24.22.1-slim   (installed dist, read 2026-12-02)
 # The check used to print node:24.19.0-slim on every build -- wrong on 2026.8.x/9.1/9.2 and,
 # after 2026.9.7, wrong again. Now it names the image only for a build whose default was
 # actually read (exact match); every other build gets no literal at all.
@@ -229,6 +234,11 @@ def test_default_image_is_named_per_measured_build():
         "2026.11.4": "node:24.22.1-slim",
         "2026.11.5": "node:24.22.1-slim",
         "2026.11.6": "node:24.22.1-slim",
+        "2026.11.7": "node:24.22.1-slim",
+        "2026.11.11": "node:24.22.1-slim",
+        "2026.11.12": "node:24.22.1-slim",
+        "2026.11.13": "node:24.22.1-slim",
+        "2026.12.1": "node:24.22.1-slim",
     }
     from clawseccheck.checks._config import _NODE_WORKER_DEFAULT_IMAGE_BY_BUILD as table
     # the table is EXACTLY these measured builds -- no row was added on an inference
@@ -252,7 +262,7 @@ def test_default_image_is_not_named_for_a_build_nobody_read():
     # builds (2026.8.3 was never read, so the step function is not extrapolated), or newer
     # than the last row
     for build in (None, "", "2026.9.7-beta.1", "2026.9", "2026.8.0", "2026.7.35", "2026.8.3",
-                  "2026.9.2-1", "2026.9.7.1", "2026.9.10", "2026.10.11", "2026.11.7", "2027.1.1"):
+                  "2026.9.2-1", "2026.9.7.1", "2026.9.10", "2026.10.11", "2026.11.8", "2026.11.14", "2026.12.2", "2027.1.1"):
         detail = _detail_on(build)
         assert "node:" not in detail, (build, detail)
         assert "default image for the installed build" in detail, (build, detail)
@@ -308,12 +318,13 @@ def test_default_image_table_matches_the_installed_dist():
     files = dist_files(
         "startup-state-*.mjs",
         symbol="DEFAULT_NODE_WORKER_CONTAINER_IMAGE",
-        contains="DEFAULT_NODE_WORKER_CONTAINER_IMAGE = ",
+        contains="DEFAULT_NODE_WORKER_CONTAINER_IMAGE",
     )
     declared = set()
     for path in files:
+        # spaced `= "x"` up to 2026.11.7, minified `=\`x\`` from 2026.11.11 (C-811)
         declared.update(re.findall(
-            r'DEFAULT_NODE_WORKER_CONTAINER_IMAGE = "([^"]+)"',
+            r'DEFAULT_NODE_WORKER_CONTAINER_IMAGE\s*=\s*["`]([^"`]+)["`]',
             path.read_text(encoding="utf-8", errors="replace")))
     assert len(declared) == 1, declared  # one constant, one value (positive control)
     c = _ctx(_CONTAINER)

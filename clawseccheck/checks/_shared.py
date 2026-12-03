@@ -3926,7 +3926,8 @@ def _channel_has_implicit_default_account(name: str, raw_node: dict, cfg=None) -
 #     imessage, line, mattermost, slack, sms, synology-chat, whatsapp, x, zalo, zalouser
 #     (e.g. [tag] slack/src/accounts.ts:66-81, x/src/accounts.ts:20-26,
 #     whatsapp/src/account-config.ts:12). Unknown/third-party channels get the same rule.
-#   `normalizeAccountId` (agent-id canonicalization, dist agent-id-CQjtp2ft.mjs:14-20, same read: trim,
+#   `normalizeAccountId` (agent-id canonicalization, dist agent-id-CQjtp2ft.mjs:14-20 as of 2026.11.5,
+#     agent-id-cOfqmfln.mjs on 2026.11.12, same statements; same read: trim,
 #     lowercase, runs of invalid characters to "-", leading/trailing dashes dropped) where the
 #     channel passes it: clickclack ([tag] clickclack/src/accounts.ts:85), irc
 #     (irc/src/accounts.ts:40), raft (raft/src/accounts.ts:23), qa-channel

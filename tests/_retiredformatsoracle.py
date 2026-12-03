@@ -54,7 +54,7 @@ sys.path.insert(0, str(HERE.parent))
 BATTERY_PATH = HERE / "data" / "retiredformats_battery.json"
 
 #: The build the battery was generated against (recorded in the battery header).
-ORACLE_BUILD = "2026.11.6"
+ORACLE_BUILD = "2026.12.1"
 
 _FINDER = "findRetiredConfigUpgradeRequirement"
 
@@ -82,14 +82,11 @@ console.log("@@RESULT@@" + JSON.stringify(out));
 
 
 def _exports(path: Path) -> "dict[str, str]":
-    text = path.read_text(encoding="utf-8", errors="replace")
-    out: "dict[str, str]" = {}
-    for stmt in re.findall(r"^export \{(.+?)\};", text, re.M):
-        for part in stmt.split(","):
-            bits = part.strip().split(" as ")
-            if len(bits) == 2:
-                out[bits[0].strip()] = bits[1].strip()
-    return out
+    """``{local name: exported name}`` of *path*'s ``export { a as b }`` statements, spaced or
+    minified (C-811: 2026.11.11 writes ``}export{a as t};`` mid-line, which the old
+    ``^export \\{(.+?)\\};`` line anchor never saw)."""
+    from _distgrounding import js_exports
+    return js_exports(path.read_text(encoding="utf-8", errors="replace"))
 
 
 def dist_version() -> "str | None":
@@ -108,15 +105,27 @@ def finder_bundle() -> Path:
 
 
 def _region(text: str) -> str:
-    """The text of the first ``//#region`` ... ``//#endregion`` block of a bundle."""
-    start = text.index("//#region")
-    return text[start:text.index("//#endregion", start)]
+    """The first bundled source module of a bundle, opener line included.
+
+    C-811: read through :func:`_distgrounding.js_regions`, so the minified ``//!src/x.ts``
+    opener (no ``//#endregion``) works as well as the spaced ``//#region`` ... ``//#endregion``
+    pair. The opener line is kept so the digest of a SPACED build is byte-identical to what the
+    old ``text[index("//#region"):index("//#endregion")]`` slice hashed."""
+    from _distgrounding import _JS_REGION_RE, js_regions
+    regions = js_regions(text)
+    assert regions, "no //#region or //! source-module opener in this bundle -- re-ground"
+    opener = _JS_REGION_RE.search(text)
+    assert opener.group(1) == regions[0][0]
+    return opener.group(0) + regions[0][1]
 
 
 def _function_text(text: str, name: str) -> str:
-    m = re.search(rf"^function {re.escape(name)}\(.*?\n}}\n", text, re.M | re.S)
-    assert m, f"function {name} not found"
-    return m.group(0)
+    """The ONE top-level ``function name(...) {...}`` (:func:`_distgrounding.js_function_text`,
+    either dist spelling; zero or two declarations raise), plus the newline the spaced-era
+    ``^function name\\(.*?\\n}\\n`` read ended on -- kept so a spaced build's digest is
+    unchanged."""
+    from _distgrounding import js_function_text
+    return js_function_text(text, name) + "\n"
 
 
 def vendor_sources() -> "dict[str, str]":
@@ -146,22 +155,86 @@ def finder_digest() -> str:
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
 
+#: The finder's closing guard, ``if (<retired>.length === 0) return;``, in either spelling.
+#: 2026.11.5 minified the local names (``retired`` -> ``t``), 2026.11.11 the whitespace.
+_CLOSING_GUARD_RE = re.compile(r"if\s*\(\s*[\w$]+\.length\s*===\s*0\s*\)\s*return\s*;")
+
+
+def _string_literals(code: str) -> "list[str]":
+    """Every string / template literal of *code*, quotes included, in source order --
+    the gaps :func:`_distgrounding._js_tokens` steps over (comment and regex bodies, which it
+    steps over too, are skipped here). Lexed, not regexed: the minified dist nests templates
+    (`` `${n?`${n}.${i}`:i}` ``), which a ``` `[^`]*` ``` regex splits in the wrong place."""
+    from _distgrounding import _js_skip_regex, _js_skip_string, _js_tokens
+    out: "list[str]" = []
+    prev_end = 0
+
+    def gap(lo: int, hi: int) -> None:
+        k = lo
+        while k < hi:
+            c = code[k]
+            if c in "\"'`":
+                e = _js_skip_string(code, k)
+                out.append(code[k:e])
+                k = e
+            elif code.startswith("//", k):
+                nl = code.find("\n", k)
+                k = hi if nl < 0 else nl
+            elif code.startswith("/*", k):
+                k = code.index("*/", k) + 2
+            elif c == "/":
+                k = _js_skip_regex(code, k)
+            else:
+                k += 1
+
+    for i, _c in _js_tokens(code):
+        if i > prev_end:
+            gap(prev_end, i)
+        prev_end = i + 1
+    gap(prev_end, len(code))
+    return out
+
+
+def _literal_words(lit: str, words: "set[str]") -> None:
+    """A literal's vocabulary. A plain string (``"x"``, ``'x'``, or a template with no
+    interpolation, which is how the minified dist spells ``"x"``) is one word, verbatim; an
+    interpolated template contributes the identifier words of its literal pieces
+    (``surfaces.${id}`` -> ``surfaces``) and, recursively, the literals inside each ``${...}``."""
+    from _distgrounding import _js_matching
+    body = lit[1:-1]
+    if "\\" in body:
+        return
+    if lit[0] != "`" or "${" not in body:
+        words.add(body)
+        return
+    pieces, k, start = [], 0, 0
+    while k < len(body):
+        if body.startswith("${", k):
+            pieces.append(body[start:k])
+            end = _js_matching(body, k + 1)
+            for inner in _string_literals(body[k + 2:end]):
+                _literal_words(inner, words)
+            k = start = end + 1
+        else:
+            k += 1
+    pieces.append(body[start:])
+    for piece in pieces:
+        words.update(re.findall(r"[A-Za-z][A-Za-z0-9-]*", piece))
+
+
 def vendor_vocabulary() -> "list[str]":
-    """Every key name / retired value the finder's detection body mentions: its double-quoted
-    literals plus the identifier words inside its template literals (``surfaces.${id}`` ->
-    ``surfaces``), minus the closing ``return {message, nextAction}`` block (prose)."""
+    """Every key name / retired value the finder's detection body mentions: its plain string
+    literals plus the identifier words inside its interpolated template literals
+    (``surfaces.${id}`` -> ``surfaces``), minus the closing ``return {message, nextAction}``
+    block (prose). Spelling-agnostic (C-811): ``"x"`` and the minified dist's `` `x` `` are the
+    same word."""
     body = vendor_sources()["finder"]
-    # 2026.11.5 minified the local names (`retired` -> `t`), so the closing guard is found by
-    # shape, not by name.
-    m = re.search(r"if \(\w+\.length === 0\) return;", body)
+    m = _CLOSING_GUARD_RE.search(body)
     assert m, "the finder's closing `if (<retired>.length === 0) return;` guard moved; re-ground"
     body = body[:m.start()]
     words: "set[str]" = set()
-    for lit in re.findall(r'"([^"\\\n]*)"', body):
-        words.add(lit)
-    for tpl in re.findall(r"`([^`]*)`", body):
-        for piece in re.split(r"\$\{[^}]*\}", tpl):
-            words.update(re.findall(r"[A-Za-z][A-Za-z0-9-]*", piece))
+    for lit in _string_literals(body):
+        _literal_words(lit, words)
     return sorted(words)
 
 

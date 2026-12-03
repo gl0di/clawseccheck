@@ -273,19 +273,29 @@ def _dispatcher_rules_apply(version) -> bool:
 # the answer for the new names (skills_search, skills_read, sessions_create) and for
 # heartbeat_respond, which a <=2026.11.4 "group:automation" grant no longer names; nothing in
 # clawseccheck/ asks about any of them by name except the user-written alsoAllow candidate filter.
+# Re-grounded against openclaw@2026.11.12 (C-811; tables read by execution 2026-11-30, the same on
+# the 2026.11.11 tarball): one new catalog tool, "skill_library", split out of "skill_workshop"
+# (Doctor extends policies that named skill_workshop, meta.migrations.skillLibraryToolSplit). It
+# joined group:agents, group:openclaw and the coding profile, each right after "skill_workshop";
+# no other table changed. Build-agnostic as above: on a <=2026.11.7 install these tables name a
+# tool that build does not have, which changes no answer for any tool that build does have.
+# Re-grounded against openclaw@2026.12.1 (tables read by execution 2026-12-02): one new catalog
+# tool, "session_project" (moves the conversation into a project), right after "github_publish"
+# in group:openclaw, group:sessions and the coding profile, and right after "sessions_spawn" in
+# the messaging profile; no other table changed. Build-agnostic as above.
 _CORE_TOOL_GROUPS = {
     "group:openclaw": [
         "decision_evaluate", "code_execution", "secrets", "web_search", "web_fetch", "x_search",
         "memory_search", "memory_get", "personal_instructions", "presence", "sessions",
         "sessions_create", "sessions_list", "sessions_history", "sessions_search", "conversations_list",
         "conversations_send", "conversations_turn", "sessions_send", "sessions_spawn",
-        "github_identity_status", "github_publish", "agents_wait", "sessions_yield", "subagents",
-        "session_status", "suggest_task", "dismiss_task", "browser",
+        "github_identity_status", "github_publish", "session_project", "agents_wait",
+        "sessions_yield", "subagents", "session_status", "suggest_task", "dismiss_task", "browser",
         "screen", "theme", "dashboard", "terminal", "portal", "show_widget", "message",
         "automations", "gateway", "plugins", "openclaw", "nodes", "computer", "mobile_ui",
         "agents_list", "get_goal", "create_goal", "update_goal", "progress_card", "ask_user",
-        "skill_workshop", "skills_search", "skills_read", "view_image", "image_generate",
-        "music_generate", "video_generate", "tts", "pdf",
+        "skill_workshop", "skill_library", "skills_search", "skills_read", "view_image",
+        "image_generate", "music_generate", "video_generate", "tts", "pdf",
     ],
     "group:fs": ["ls", "read", "write", "edit", "apply_patch"],
     "group:runtime": ["exec", "process", "code_execution", "secrets"],
@@ -294,8 +304,9 @@ _CORE_TOOL_GROUPS = {
     "group:sessions": [
         "presence", "sessions", "sessions_create", "sessions_list", "sessions_history",
         "sessions_search", "conversations_list", "conversations_send", "conversations_turn", "sessions_send",
-        "sessions_spawn", "github_identity_status", "github_publish", "agents_wait",
-        "sessions_yield", "subagents", "session_status", "suggest_task", "dismiss_task",
+        "sessions_spawn", "github_identity_status", "github_publish", "session_project",
+        "agents_wait", "sessions_yield", "subagents", "session_status", "suggest_task",
+        "dismiss_task",
     ],
     "group:ui": [
         "browser", "screen", "theme", "dashboard", "terminal", "portal", "canvas", "show_widget",
@@ -305,7 +316,8 @@ _CORE_TOOL_GROUPS = {
     "group:nodes": ["nodes", "computer", "mobile_ui"],
     "group:agents": [
         "decision_evaluate", "agents_list", "get_goal", "create_goal", "update_goal",
-        "progress_card", "ask_user", "skill_workshop", "skills_search", "skills_read",
+        "progress_card", "ask_user", "skill_workshop", "skill_library", "skills_search",
+        "skills_read",
     ],
     "group:media": [
         "view_image", "image_generate", "music_generate", "video_generate", "tts", "pdf",
@@ -333,17 +345,20 @@ _CORE_TOOL_PROFILES = {
         "memory_get", "personal_instructions", "presence", "sessions", "sessions_create",
         "sessions_list", "sessions_history", "sessions_search", "conversations_list", "conversations_send",
         "conversations_turn", "sessions_send", "sessions_spawn", "github_identity_status",
-        "github_publish", "agents_wait", "sessions_yield", "subagents", "session_status",
+        "github_publish", "session_project", "agents_wait", "sessions_yield", "subagents",
+        "session_status",
         "suggest_task", "dismiss_task", "screen", "theme", "dashboard", "terminal",
         "portal", "automations", "gateway", "plugins", "get_goal", "create_goal", "update_goal",
-        "progress_card", "ask_user", "skill_workshop", "skills_search", "skills_read",
-        "view_image", "image_generate", "music_generate", "video_generate", "bundle-mcp",
+        "progress_card", "ask_user", "skill_workshop", "skill_library", "skills_search",
+        "skills_read", "view_image", "image_generate", "music_generate", "video_generate",
+        "bundle-mcp",
     ],
     "messaging": [
         "decision_evaluate", "secrets", "personal_instructions", "presence", "sessions",
         "sessions_create", "sessions_list", "sessions_history", "sessions_search", "conversations_list",
         "conversations_send", "conversations_turn", "sessions_send", "sessions_spawn",
-        "sessions_yield", "subagents", "session_status", "theme", "message", "gateway",
+        "session_project", "sessions_yield", "subagents", "session_status", "theme", "message",
+        "gateway",
         "ask_user", "bundle-mcp",
     ],
     "full": ["*"],

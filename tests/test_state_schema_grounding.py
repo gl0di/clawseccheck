@@ -108,6 +108,19 @@ SNAPSHOT_FILE = Path(__file__).resolve().parent / "state_schema_snapshot.sql"
 # Unset, it is byte-identical to the REAL_HOME-derived path this used to hard-code (B-519:
 # REAL_HOME, not Path.home() — see tests/_realhome.py).
 SCHEMA_SQL_CONST_MARKER = 'const OPENCLAW_STATE_SCHEMA_SQL = "'
+# C-811: OpenClaw 2026.11.11 minified its dist, so the declaration is now
+# `const OPENCLAW_STATE_SCHEMA_SQL=` + a backtick TEMPLATE (11.12:
+# `sqlite-database-admission-*.mjs`), not `= "`. The marker above stays as the spaced form's
+# spelling in messages; the definition itself is matched by this regex, which takes either
+# spacing and either quote. Deliberately UNANCHORED, like the `str.count` it replaces: a
+# commented-out second declaration must still count and fail loudly (B-834's "marker inside
+# a comment" guard). A `const` initialised from anything that is not a
+# literal (`=process.getBuiltinModule(...).readFileSync(...)`, the 11.12 `config-doctor/`
+# and `state-retention/` workers) does not match: it is a read of a file the package does
+# not ship, exactly as `config-doctor/runtime-*.js` was before (see
+# `_find_state_schema_defining_js`).
+_SCHEMA_SQL_DECL_RE = re.compile(
+    r"\bconst\s+OPENCLAW_STATE_SCHEMA_SQL\s*=\s*([`\"])")
 
 # B-834: how the vendor spells the state-schema VERSION, oldest to newest form. Through
 # 2026.9.4 it was a named constant in `openclaw-state-db-contract-*`; 2026.9.5 removed the
@@ -154,7 +167,8 @@ _SCHEMA_VERSION_ANCHORS = (
     ("migration-version guard",
      re.compile(r"\breadStateSchemaMigrationVersion\s*\([^)]{0,200}\)\s*!==\s*(\d+)(?![\w.])")),
     ("newer-schema error",
-     re.compile(r'\bcreateNewerSqliteSchemaVersionError\(\s*"OpenClaw state database"\s*,'
+     # C-811: the minified dist (2026.11.11+) spells the label as a backtick template.
+     re.compile(r'\bcreateNewerSqliteSchemaVersionError\(\s*(?:"OpenClaw state database"|`OpenClaw state database`)\s*,'
                 r"[^,()]+,[^,()]+,\s*(\d+)\s*[,)]")),
 )
 
@@ -243,7 +257,7 @@ def _state_schema_defining_files(dist_dir: Path) -> "list[Path]":
                     f"cannot read {path} while looking for {SCHEMA_SQL_CONST_MARKER!r}: {exc}. "
                     "An unreadable bundle could be the one that defines the state schema."
                 ) from exc
-            occurrences = text.count(SCHEMA_SQL_CONST_MARKER)
+            occurrences = len(_SCHEMA_SQL_DECL_RE.findall(text))
             if occurrences > 1:
                 raise AssertionError(
                     f"{path} contains {SCHEMA_SQL_CONST_MARKER!r} {occurrences} times (a "
@@ -322,27 +336,18 @@ def _find_state_schema_defining_js(dist_dir: Path) -> Path:
 
 
 def _extract_vendor_schema_sql(js_text: str) -> str:
-    """The unescaped SQL text of `const OPENCLAW_STATE_SCHEMA_SQL = "..."`."""
-    idx = js_text.find(SCHEMA_SQL_CONST_MARKER)
-    if idx == -1:
+    """The unescaped SQL text of `const OPENCLAW_STATE_SCHEMA_SQL = "..."` (spaced dist) or
+    `const OPENCLAW_STATE_SCHEMA_SQL=`...`` (minified, 2026.11.11+). Read by the same
+    literal reader as the worker copy, so a template carrying a `${...}` interpolation or
+    an unterminated literal fails loudly instead of yielding partial SQL."""
+    m = _SCHEMA_SQL_DECL_RE.search(js_text)
+    if m is None:
         raise AssertionError(
-            f"{SCHEMA_SQL_CONST_MARKER!r} not found — the dist no longer defines the "
-            "state schema the way this guard expects; re-ground it against the current "
-            "bundle before trusting anything downstream."
+            f"{SCHEMA_SQL_CONST_MARKER!r} (or its minified backtick spelling) not found — "
+            "the dist no longer defines the state schema the way this guard expects; "
+            "re-ground it against the current bundle before trusting anything downstream."
         )
-    start = idx + len(SCHEMA_SQL_CONST_MARKER)
-    i, n = start, len(js_text)
-    while i < n:
-        c = js_text[i]
-        if c == "\\":
-            i += 2
-            continue
-        if c == '"':
-            break
-        i += 1
-    else:
-        raise AssertionError("unterminated OPENCLAW_STATE_SCHEMA_SQL string literal in the dist")
-    return _unescape_js_double_quoted(js_text[start:i])
+    return _read_assigned_schema_literal(js_text, m)
 
 
 # --------------------------------------------------------------------------------------
@@ -2654,20 +2659,33 @@ def _survey_schema_sql_constants(dist_dir: Path, wanted) -> "tuple[set, dict]":
     return seen, found
 
 
+# C-811: a table-name literal in either dist spelling -- `"t"` (spaced) or a plain backtick
+# template `` `t` `` (minified, 2026.11.11+). The template form admits no `$`, so an
+# interpolated name (`${x}`) is never read as a literal: it fails the definition match and
+# stops the generator, as any unmodelled shape does. Named groups: `dq`/`tq` the literal's
+# text, `ident` an identifier argument (see `_table_literal`).
+_TABLE_LIT = r"(?:\"(?P<dq>[^\"\\\n]*)\"|`(?P<tq>[^`\\$\n]*)`)"
+
 _DERIVED_DEFINITION_RE = re.compile(
     r"extractSqliteTableSchema\(\s*OPENCLAW_STATE_SCHEMA_SQL\s*,\s*"
-    r"(?:\"([^\"\\\n]*)\"|([A-Za-z_$][\w$]*))\s*\)\s*;")
+    r"(?:" + _TABLE_LIT + r"|(?P<ident>[A-Za-z_$][\w$]*))\s*\)\s*;")
 
 # 2026.10.10: `NAME = getOpenClawStateFeatureSchemaSql(<table>);`. EXACTLY one argument: an options
 # argument makes the helper skip featureLocalSql (`options === void 0` guards that branch), so
 # that call is a different shape and must stop, not match.
 _FEATURE_DEFINITION_RE = re.compile(
-    r"getOpenClawStateFeatureSchemaSql\(\s*(?:\"([^\"\\\n]*)\"|([A-Za-z_$][\w$]*))\s*\)\s*;")
+    r"getOpenClawStateFeatureSchemaSql\(\s*(?:" + _TABLE_LIT + r"|(?P<ident>[A-Za-z_$][\w$]*))\s*\)\s*;")
+
+
+def _table_literal(m: "re.Match") -> "str | None":
+    """The text of the `_TABLE_LIT` literal *m* matched, in whichever spelling; None if the
+    match took another branch."""
+    return m.group("dq") if m.group("dq") is not None else m.group("tq")
 
 
 def _local_string_bindings(text: str, ident: str) -> "set[str]":
-    return set(re.findall(
-        rf"\b(?:const|let|var)\s+{re.escape(ident)}\s*=\s*\"([^\"\\\n]*)\"\s*[;,]", text))
+    return {_table_literal(m) for m in re.finditer(
+        rf"\b(?:const|let|var)\s+{re.escape(ident)}\s*=\s*{_TABLE_LIT}\s*[;,]", text)}
 
 
 def _imported_string_bindings(text: str, ident: str, path: Path) -> "set[str]":
@@ -2747,9 +2765,9 @@ def _survey_call_defined_constants(dist_dir: Path, names, definition_re, shape) 
                             f"{path} defines it as `{text[m.end():m.end() + 100].strip()}...` -- "
                             f"not the one shape this guard models (`{modelled}`). "
                             "Re-ground the classification.")
-                    table = d.group(1)
+                    table = _table_literal(d)
                     if table is None:
-                        table = _bound_string_literal(text, d.group(2), name, path)
+                        table = _bound_string_literal(text, d.group("ident"), name, path)
                     found[name].append((path, table))
     return found
 

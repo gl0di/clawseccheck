@@ -28,7 +28,7 @@ import re
 import pytest
 
 import clawseccheck.toolpolicy as _toolpolicy
-from _distgrounding import _spellings, dist_text, require_dist
+from _distgrounding import _spellings, dist_text, js_lit, require_dist
 
 from clawseccheck import toolpolicy
 from clawseccheck.checks import _shared
@@ -198,15 +198,15 @@ def test_dist_still_defaults_workspace_only_to_false():
         "semantic moved with it"
     )
     body = text.split("function resolveEffectiveToolFsWorkspaceOnly", 1)[1][:200]
-    assert "workspaceOnly === true" in body, body
+    assert re.search(r"workspaceOnly\s*===\s*true", body), body  # either dist spelling (C-811)
 
 
 def test_dist_profile_enum_matches_the_known_set():
     text = dist_text("zod-schema.agent-runtime-*.js", symbol="ToolProfileSchema",
                      contains="ToolProfileSchema")
-    block = re.search(r"ToolProfileSchema = union\(\[(.*?)\]\)", text, re.S)
+    block = re.search(r"ToolProfileSchema\s*=\s*union\(\s*\[(.*?)\]\s*\)", text, re.S)
     assert block, "ToolProfileSchema not found — re-ground _KNOWN_PROFILES"
-    found = set(re.findall(r'literal\("([a-z]+)"\)', block.group(1)))
+    found = set(re.findall(r'literal\(\s*["\'`]([a-z]+)["\'`]\s*\)', block.group(1)))
     assert found == set(toolpolicy._KNOWN_PROFILES), found
 
 
@@ -223,7 +223,7 @@ def test_dist_still_grants_read_to_exactly_the_profiles_we_name():
     records = catalog_tool_records(text)
     assert records.get("read"), "the read tool entry moved — re-ground _PROFILES_GRANTING_READ"
     named = set(records["read"]["profiles"])
-    wildcard = re.search(r'full: \{ allow: \["\*"\] \}', text)
+    wildcard = re.search(r"full:\s*\{\s*allow:\s*\[\s*" + js_lit("*") + r"\s*\]\s*\}", text)
     assert wildcard, 'the "full" profile is no longer allow-all — re-ground'
     assert named | {"full"} == set(toolpolicy._PROFILES_GRANTING_READ), named
 

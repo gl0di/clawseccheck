@@ -20,7 +20,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
-from _distgrounding import dist_file
+from _distgrounding import dist_file, js_exports, js_lit
 
 import clawseccheck.checks as C
 from clawseccheck.catalog import PASS, UNKNOWN, WARN
@@ -110,19 +110,12 @@ _MODE_CASES = [
 # rename rebind silently — silent rebinding is what made this cost a diagnosis instead of
 # a test failure that says what it means.
 # --------------------------------------------------------------------------------------
-_EXPORT_RE = re.compile(r"^export \{(.+?)\};", re.M)
-
-
 def _export_aliases(js_path: Path) -> "dict[str, str]":
-    """realName -> minified alias, read from the bundle's own export statement."""
-    text = js_path.read_text(encoding="utf-8", errors="replace")
-    out: "dict[str, str]" = {}
-    for stmt in _EXPORT_RE.findall(text):
-        for part in stmt.split(","):
-            bits = part.strip().split(" as ")
-            if len(bits) == 2:
-                out[bits[0].strip()] = bits[1].strip()
-    return out
+    """realName -> minified alias, read from the bundle's own export statement.
+
+    C-811: 2026.11.11 minified the dist (``export{a as t,b};`` mid-line), which the old
+    ``^export \\{(.+?)\\};`` read parsed as no exports at all; ``js_exports`` reads both."""
+    return js_exports(js_path.read_text(encoding="utf-8", errors="replace"))
 
 
 def _alias_map(js_path: Path, names) -> str:
@@ -540,6 +533,41 @@ def test_the_ban_list_covers_every_claim_the_previous_revision_actually_made():
 # 5. The vendor's own words, and the source split they settle
 # ======================================================================================
 
+#: C-811: the two vendor shapes below, in either dist spelling (spaced, or minified with no
+#: whitespace and template-literal strings). Pinned against a positive AND a negative input
+#: by ``test_the_mcp_cli_shape_regexes_accept_both_spellings_and_reject_a_changed_shape``.
+_ARROW_PARAM = r"(?:\(\s*\w+\s*\)|\w+)\s*=>\s*"
+_APPROVAL_HINT_CONDITION_RE = (
+    r"\b\w+\s*===\s*" + js_lit("auto") + r"\s*&&\s*\w+\.length\s*>\s*0\s*&&\s*"
+    r"\w+\.every\(\s*" + _ARROW_PARAM
+    + r"Object\.keys\(\s*\w+\.codexAnnotations\s*\?\?\s*\{\s*\}\s*\)\.length\s*===\s*0\s*\)")
+_PROBE_TOOLS_PROJECTION_RE = (
+    r"\btools:\s*\w+\.map\(\s*" + _ARROW_PARAM + r"\w+\.name\s*\)\.toSorted\(\)")
+
+
+def test_the_mcp_cli_shape_regexes_accept_both_spellings_and_reject_a_changed_shape():
+    spaced_cond = ('r === "auto" && i.length > 0 && i.every((e) => '
+                   'Object.keys(e.codexAnnotations ?? {}).length === 0)')
+    mini_cond = "r===`auto`&&i.length>0&&i.every(e=>Object.keys(e.codexAnnotations??{}).length===0)"
+    for text in (spaced_cond, mini_cond):
+        assert re.search(_APPROVAL_HINT_CONDITION_RE, text), text
+    # a changed condition (``some`` instead of ``every``, or a different mode) must not match
+    assert not re.search(_APPROVAL_HINT_CONDITION_RE, mini_cond.replace(".every(", ".some("))
+    assert not re.search(_APPROVAL_HINT_CONDITION_RE, mini_cond.replace("`auto`", "`prompt`"))
+    for text in ("tools: r.map((e) => e.name).toSorted()", "tools:r.map(e=>e.name).toSorted()"):
+        assert re.search(_PROBE_TOOLS_PROJECTION_RE, text), text
+    # a projection that carries more than the name is exactly what this pin must catch
+    assert not re.search(_PROBE_TOOLS_PROJECTION_RE,
+                         "tools:r.map(e=>({name:e.name,a:e.codexAnnotations})).toSorted()")
+    for text in ('t.codexApprovalMode ?? "auto"', "t.codexApprovalMode??`auto`"):
+        assert re.search(r"\bcodexApprovalMode\s*\?\?\s*" + js_lit("auto"), text), text
+    assert not re.search(r"\bcodexApprovalMode\s*\?\?\s*" + js_lit("auto"),
+                         "t.codexApprovalMode??`prompt`")
+    # the minified export statement the old ``^export \{`` read parsed as "no exports"
+    assert js_exports("x();export{a as t,b};") == {"a": "t", "b": "b"}
+    assert js_exports("export { a as t, b };") == {"a": "t", "b": "b"}
+
+
 @pytest.mark.skipif(shutil.which("node") is None, reason="no node on this machine")
 def test_openclaw_itself_says_annotations_are_what_removes_the_approval_step():
     """The strongest available grounding for how this finding is FRAMED, and it is the
@@ -565,10 +593,10 @@ def test_openclaw_itself_says_annotations_are_what_removes_the_approval_step():
     # letter now: ``const r = t.codexApprovalMode ?? "auto"`` then ``r === "auto" && i.length
     # > 0 && i.every((e) => Object.keys(e.codexAnnotations ?? {}).length === 0)``), so the
     # condition is pinned by SHAPE, with the vendor's own property names as the anchors.
-    assert re.search(r'\bcodexApprovalMode \?\? "auto"', text)
-    assert re.search(
-        r'\b\w+ === "auto" && \w+\.length > 0 && \w+\.every\(\(\w+\) => '
-        r'Object\.keys\(\w+\.codexAnnotations \?\? \{\}\)\.length === 0\)', text), (
+    # 2026.11.11 minified it further (``r===`auto`&&i.length>0&&i.every(e=>...)``): spacing
+    # optional, the literal in any quoting, the arrow's parameter with or without parens.
+    assert re.search(r"\bcodexApprovalMode\s*\?\?\s*" + js_lit("auto"), text)
+    assert re.search(_APPROVAL_HINT_CONDITION_RE, text), (
         "the approvalHint emission condition moved — re-check the B333 framing")
 
 
@@ -582,7 +610,8 @@ def test_the_probe_still_cannot_carry_annotations_so_the_source_split_stands():
     """
     text = dist_file("mcp-cli-*.js", symbol="codexApprovalMode").read_text(errors="replace")
     # 2026.11.5: ``projectedTools``/``tool`` became one-letter locals; same projection.
-    assert re.search(r"\btools: \w+\.map\(\(\w+\) => \w+\.name\)\.toSorted\(\)", text), (
+    # 2026.11.11: ``tools:r.map(e=>e.name).toSorted()`` -- same projection, minified.
+    assert re.search(_PROBE_TOOLS_PROJECTION_RE, text), (
         "the probe's tool projection changed shape — re-check whether it now carries "
         "annotations, because B333's UNKNOWN source legs assume it cannot"
     )

@@ -116,7 +116,14 @@ from functools import lru_cache
 from pathlib import Path
 
 import pytest
-from _distgrounding import OPENCLAW_DIST, _spellings
+from _distgrounding import OPENCLAW_DIST
+from _distgrounding import (
+    _JS_REGEX_KEYWORDS,
+    _JS_REGEX_PREV,
+    _js_skip_regex,
+    _js_skip_string,
+    _spellings,
+)
 
 pytestmark = pytest.mark.mechanical
 
@@ -1286,10 +1293,6 @@ def test_wrapper_with_no_call_site_anywhere_raises(tmp_path, monkeypatch):
 # --------------------------------------------------------------------------------------
 
 _JS_IDENT = r"[A-Za-z_$][A-Za-z0-9_$]*"
-# Characters after which a `/` opens a regex literal rather than meaning division. The zod
-# schema is full of `.regex(/^svc:[a-z0-9]{0,61}$/)`, whose braces would otherwise wreck
-# every bracket count downstream.
-_JS_REGEX_PRECEDERS = frozenset("(,=:[!&|?{};+-*%~^<>\n")
 # zod object constructors whose argument carries the shape.
 _ZOD_OBJECT_CTORS = ("object", "strictObject", "looseObject")
 # Alias/spread expansion is bounded; the schema's real nesting is far shallower than this.
@@ -1672,10 +1675,19 @@ _NOT_IN_CURRENT_SCHEMA = {
 def _blank_js_noncode(text: str) -> str:
     """Overwrite comment, string and regex-literal CONTENT with spaces, keeping every other
     character at its original offset. Bracket counting downstream is only sound once braces
-    that live inside `"{"` or `/x{2,3}/` are gone."""
+    that live inside `"{"` or `/x{2,3}/` are gone.
+
+    The lexer is `_distgrounding`'s (`_js_skip_string` / `_js_skip_regex`, the same
+    regex-vs-division rule `_js_tokens` applies), not a second hand-rolled one. OpenClaw
+    2026.11.11 minified its dist and writes every string as a backtick template, so
+    `` `${n?`${n}.${i}`:i}` `` -- a template nested in a template's `${}` -- is ordinary
+    there; the old scanner closed the outer template at the inner one's opening backtick
+    and counted the rest as code. The opening delimiter is kept (string-literal object keys
+    are matched as `"\\s*"` downstream); everything after it up to the literal's end is
+    blanked, newlines excepted."""
     out = list(text)
     i, n = 0, len(text)
-    prev = ""
+    prev, word = "", ""
 
     def blank(start: int, stop: int) -> None:
         for k in range(max(start, 0), min(stop, n)):
@@ -1684,6 +1696,13 @@ def _blank_js_noncode(text: str) -> str:
 
     while i < n:
         c = text[i]
+        if c in "\"'`":
+            j = min(_js_skip_string(text, i), n)
+            # A closed literal keeps its closing delimiter; an unterminated one is blanked
+            # to the end, as before.
+            blank(i + 1, j - 1 if text[j - 1] == c and j - 1 > i else j)
+            i, prev, word = j, c, ""
+            continue
         if c == "/" and i + 1 < n and text[i + 1] == "/":
             j = text.find("\n", i)
             j = n if j < 0 else j
@@ -1696,41 +1715,16 @@ def _blank_js_noncode(text: str) -> str:
             blank(i, j)
             i = j
             continue
-        if c in "\"'`":
-            j = i + 1
-            while j < n:
-                if text[j] == "\\":
-                    j += 2
-                    continue
-                if text[j] == c:
-                    j += 1
-                    break
-                j += 1
-            blank(i + 1, j - 1)
-            i, prev = j, c
+        if c == "/" and (prev == "" or prev in _JS_REGEX_PREV or word in _JS_REGEX_KEYWORDS):
+            j = _js_skip_regex(text, i)
+            blank(i + 1, j)
+            i, prev, word = j, "/", ""
             continue
-        if c == "/" and (prev == "" or prev in _JS_REGEX_PRECEDERS):
-            j, in_class, closed = i + 1, False, False
-            while j < n:
-                ch = text[j]
-                if ch == "\\":
-                    j += 2
-                    continue
-                if ch == "\n":
-                    break
-                if ch == "[":
-                    in_class = True
-                elif ch == "]":
-                    in_class = False
-                elif ch == "/" and not in_class:
-                    j, closed = j + 1, True
-                    break
-                j += 1
-            if closed:
-                blank(i + 1, j - 1)
-                i, prev = j, "/"
-                continue
         if not c.isspace():
+            if c.isalnum() or c in "_$":
+                word = word + c if (prev.isalnum() or prev in "_$") and not text[i - 1].isspace() else c
+            else:
+                word = ""
             prev = c
         i += 1
     return "".join(out)
@@ -1885,6 +1879,29 @@ def _dist_direct_keys(expr: str, consts: dict, visited=None, depth: int = 0) -> 
     return result
 
 
+# A declaration starts a STATEMENT, not a line (C-811, the same anchor as
+# `_distgrounding.declaration_regex`): OpenClaw 2026.11.11 minified its dist, so
+# `const X = ` at the start of a line became `;const X=` mid-line. What the `^` anchor also
+# did -- exclude an INDENTED (nested) declaration -- is now `_top_level_offsets`' job.
+_TOP_CONST_RE = re.compile(r"(?:^|(?<=[;{}]))(?:const|let|var)\s+(" + _JS_IDENT + r")\s*=\s*", re.M)
+
+
+def _top_level_offsets(code: str) -> "set[int]":
+    """Offsets of `code` (already `_blank_js_noncode`d) sitting at bracket depth 0 -- one
+    pass, so a module with hundreds of declarations is not re-lexed once per candidate.
+    Blanked code holds no bracket inside a string, comment or regex, so a plain count is
+    sound here."""
+    top, depth = set(), 0
+    for i, c in enumerate(code):
+        if depth == 0:
+            top.add(i)
+        if c in "([{":
+            depth += 1
+        elif c in ")]}":
+            depth -= 1
+    return top
+
+
 @lru_cache(maxsize=4)
 def _dist_schema_consts_at(dist_dir: str) -> dict:
     """`NAME -> value-expression` for every top-level `const NAME = ...` across the dist's
@@ -1907,7 +1924,10 @@ def _dist_schema_consts_at(dist_dir: str) -> dict:
                          for f in Path(dist_dir).glob(spelling)})
     for js_file in dist_files:
         code = _blank_js_noncode(js_file.read_text(encoding="utf-8", errors="replace"))
-        for match in re.finditer(r"(?m)^(?:const|let|var)\s+(" + _JS_IDENT + r")\s*=\s*", code):
+        top = _top_level_offsets(code)
+        for match in _TOP_CONST_RE.finditer(code):
+            if match.start() not in top:
+                continue
             start, depth, i = match.end(), 0, match.end()
             while i < len(code):
                 c = code[i]
@@ -2252,6 +2272,34 @@ def test_dist_reader_ignores_braces_inside_strings_and_regexes():
     root = consts["Root"]
     assert _resolves_in_dist("gateway.bind", root, consts)
     assert not _resolves_in_dist("gateway.host", root, consts)
+
+
+def test_dist_reader_reads_the_minified_dist_spelling(tmp_path):
+    """C-811: OpenClaw 2026.11.11+ ships its dist minified -- every statement of a module on
+    one line, `const X=` after a `;` instead of at a line start, and every string a backtick
+    template, nested templates inside `${}` included. The old line-anchored reader parsed
+    ZERO paths from it. Pinned on a synthetic bundle so it holds whatever OpenClaw ships:
+    top-level consts are found mid-line, a const declared INSIDE a function body is not
+    (the old `^` anchor excluded it by indentation), and braces inside a nested template
+    do not throw the bracket count."""
+    (tmp_path / "zod-schema-x.mjs").write_text(
+        "import{Fn as object,qn as strictObject,Jn as string}from\"./schemas.mjs\";\n"
+        "//!src/config/zod-schema.ts\n"
+        "function f(e){const Inner=strictObject({leak:string()});return `${e?`}{`:`${e}}`}`}"
+        "const Shared={allow:string()};"
+        "const OpenClawSchema=strictObject({note:string().describe(`}) ${f(`{`)} ({`),"
+        "...Shared,gateway:strictObject({bind:string()}).optional()});"
+        "export{OpenClawSchema as t};\n",
+        encoding="utf-8",
+    )
+    consts = _dist_schema_consts_at(str(tmp_path))
+    assert {"Shared", "OpenClawSchema"} <= set(consts)
+    assert "Inner" not in consts, "a declaration nested in a function body is not top-level"
+    root = consts["OpenClawSchema"]
+    assert _resolves_in_dist("gateway.bind", root, consts)
+    assert _resolves_in_dist("allow", root, consts)
+    assert not _resolves_in_dist("gateway.host", root, consts)
+    assert not _resolves_in_dist("leak", root, consts)
 
 
 def test_dist_layer_skips_cleanly_when_openclaw_is_not_installed(monkeypatch):

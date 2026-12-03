@@ -6,14 +6,62 @@ and the detail's diff arm in different files while a single config edit moves bo
 
 Everything recorded here passes through the redaction helpers first - a server command line
 can carry a token, and this dimension is persisted to disk.
+
+F-207 (RP8): a local stdio server's CODE can change under an unchanged spec (ETUDE, arXiv
+2611.01976) - ``command``/``args`` stay byte-identical while ``server.js`` is rewritten, so
+RP1-RP7 stay silent. ``_mcp_code_trees`` fingerprints the files a local interpreter/script
+launch runs and ``snapshot()`` stores it as ``mcp_detail.<server>.code_tree``; RP8 compares it.
+
+NARROWS, does not close - what RP8 is blind to:
+
+* Code under pruned directories (``node_modules``, ``.venv``, ``venv``, ``site-packages``,
+  ``.cache``, ``dist-cache``, ``.next``, ``logs``) - a dependency swapped in place is invisible.
+* Non-code data files the code reads and evals (``.json`` besides package.json/deno.json,
+  templates, config, databases): only code-shaped files, a few manifests and ``#!`` scripts
+  are fingerprinted, so a payload parked in a data file is not seen.
+* Sibling packages OUTSIDE the entry file's directory (``../shared/lib.js``) and anything the
+  entry reaches through an absolute path elsewhere.
+* Symlinked files (never followed, as everywhere in the walk) - re-pointing one does not
+  move the digest; a symlinked ENTRY file is a note (UNKNOWN, reason "not_file"), never a
+  fingerprint.
+* ``npx``/``uvx``/``docker`` launches, whose code is re-resolved from a registry at start
+  time, and remote (url) endpoints: out of scope - ``args_pkg`` is the only signal there.
+  ``uv run`` / ``uv --directory D run``, ``bash -c`` and other shell launchers get no tree.
+* Sourceless code inside ``.zip``/``.whl`` archives, extensionless files without a ``#!``
+  line, and data files the code evals are not fingerprinted.
+* When the entry's folder is too broad to walk (``/``, the user's home, a parent of the
+  audited home, the temp dir) only the entry file itself is fingerprinted (reason
+  ``broad_dir``). The same holds when the folder holds no project marker (package.json,
+  pyproject.toml, setup.py, ...): ``~/scripts/foo.py`` is not a project, so its unrelated
+  siblings are not walked (scope "file", reason None).
+* Bounds are 2000 files / 32 MiB per server and 8000 files / 128 MiB per run. Files beyond
+  the per-server cap are reported as a note only; past the run-wide budget a server gets no
+  digest at all (note).
+
+A server is only recorded when it is a local stdio interpreter/script launch; the stored
+value carries no paths (``scope``/``digest``/``complete``/``unreadable``/``reason``, plus -
+only while the digest is unavailable - ``last``: the previous digest to compare against once
+the entry is readable again, so deleting and restoring the entry with different code is not
+silently rebased).
 """
 
 from __future__ import annotations
+import hashlib
 import json
+import os
+import re
+import tempfile
 from pathlib import Path  # noqa: F401
 
+from .. import pathprobe
+
 from ..logsafe import redact_urls_in_text, sanitize_url_host_only  # noqa: F401
-from ._shared import _h  # noqa: F401
+from ._shared import (  # noqa: F401
+    NOTE_INSPECTION_CAPPED,
+    NOTE_NO_PRIOR_RECORD,
+    NOTE_UNDETERMINED,
+    _h,
+)
 
 
 def _mcp_sig(ctx) -> dict:
@@ -93,24 +141,40 @@ def _extract_args_pkg(command: str, args) -> str:
     """
     if not isinstance(args, list):
         return ""
-    toks = [str(a) for a in args]
     cmd = Path(str(command or "")).name
+    return _args_pkg_core(cmd, args, _VALUE_FLAGS_BY_CMD, _RUNNER_LEAD_SUBCOMMANDS_BY_CMD,
+                          _RUNNER_LEAD_VALUE_MARKERS_BY_CMD) or ""
+
+
+def _args_pkg_core(cmd, args, value_flags_by_cmd, lead_subcmds_by_cmd, lead_markers_by_cmd,
+                   stop=None):
+    """F-207: ``_extract_args_pkg``'s scan with its three tables (and an optional stop
+    predicate) as parameters, so a second consumer can pass an extended COPY without
+    touching the module-level tables the ``args_pkg`` snapshot key depends on.
+
+    ``cmd`` is the command's basename. Returns the selected token, ``""`` when there is none,
+    or ``None`` when ``stop(token)`` is true for a flag met before the selection (python
+    ``-m``/``-c``, node ``-e``: no file is run at all). ``stop=None`` never returns None.
+    """
+    toks = [str(a) for a in args]
 
     idx = 0
-    lead_subcmds = _RUNNER_LEAD_SUBCOMMANDS_BY_CMD.get(cmd)
+    lead_subcmds = lead_subcmds_by_cmd.get(cmd)
     if lead_subcmds and toks and toks[0] in lead_subcmds:
         idx = 1
 
-    lead_value_markers = _RUNNER_LEAD_VALUE_MARKERS_BY_CMD.get(cmd)
+    lead_value_markers = lead_markers_by_cmd.get(cmd)
     if lead_value_markers and idx < len(toks) and toks[idx] in lead_value_markers:
         return toks[idx + 1] if idx + 1 < len(toks) else ""
 
-    value_flags = _VALUE_FLAGS_BY_CMD.get(cmd, ())
+    value_flags = value_flags_by_cmd.get(cmd, ())
     skip_next = False
     for tok in toks[idx:]:
         if skip_next:
             skip_next = False
             continue
+        if stop is not None and stop(tok):
+            return None
         if tok.startswith("-"):
             if tok in value_flags:
                 skip_next = True
@@ -263,6 +327,313 @@ def _mcp_detail_sig(ctx) -> dict:
     return out
 
 
+# ---------------------------------------------------------------------------------------
+# F-207 (RP8): the code a local stdio MCP server runs.
+# ---------------------------------------------------------------------------------------
+
+# The entry resolver's COPIES of the args_pkg tables: `_VALUE_FLAGS_BY_CMD` and the lead
+# tables are what the stored `args_pkg` key is computed from, so they are never edited in
+# place - a changed table would make an unchanged config disagree with its own baseline.
+_ENTRY_VALUE_FLAGS: "dict[str, set[str]]" = {
+    **{k: set(v) for k, v in _VALUE_FLAGS_BY_CMD.items()},
+    "python": {"-X", "-W"},
+}
+# Node's value-taking flags beyond the original table, in the COPY only (see above).
+_ENTRY_VALUE_FLAGS["node"] |= {"--import", "--require", "-r", "--loader",
+                               "--experimental-loader", "--env-file", "--conditions", "-C",
+                               "--input-type", "--title", "--inspect-port"}
+_ENTRY_LEAD_SUBCOMMANDS: "dict[str, set[str]]" = {
+    **{k: set(v) for k, v in _RUNNER_LEAD_SUBCOMMANDS_BY_CMD.items()},
+    "deno": {"run"},
+    "bun": {"run"},
+}
+_PYTHON_CMD_RE = re.compile(r"^python(3(\.\d+)?)?$")
+_ENTRY_INTERPRETERS = frozenset({"node", "nodejs", "deno", "bun", "tsx", "ts-node"})
+_NODE_NO_FILE = frozenset({"-", "-e", "--eval", "-p", "--print", "-pe", "-ep"})
+
+# Package launchers: what they run is re-resolved from a registry/image at start time, so an
+# absolute path to one (or to a symlink, e.g. an nvm shim) is out of scope, not "not_file".
+_LAUNCHERS = frozenset({"npx", "npm", "pnpm", "yarn", "bunx", "uv", "uvx", "pipx", "docker",
+                        "podman"})
+
+# A command whose realpath lies under one of these is a system binary, not server code.
+_SYSTEM_BIN_ROOTS = ("/usr", "/bin", "/sbin", "/opt/homebrew", "/usr/local/bin")
+
+_CODE_PRUNE_DIRS = frozenset({"node_modules", ".venv", "venv", "site-packages", ".cache",
+                              "dist-cache", ".next", "logs"})
+_CODE_SUFFIXES = frozenset({".js", ".mjs", ".cjs", ".ts", ".mts", ".cts", ".jsx", ".tsx",
+                            ".py", ".pyc", ".pyo", ".pyz", ".node", ".so", ".dylib",
+                            ".wasm", ".sh"})
+# A folder is a "project" - worth walking whole - only when it holds one of these.
+_PROJECT_MARKERS = ("package.json", "pyproject.toml", "setup.py", "setup.cfg",
+                    "requirements.txt", "deno.json", "deno.jsonc", "bunfig.toml",
+                    "tsconfig.json", "Pipfile")
+_CODE_NAMES = frozenset({"package.json", "pyproject.toml", "deno.json", "deno.jsonc",
+                         "bunfig.toml"})
+
+_CODE_TREE_MAX_FILES = 2000
+_CODE_TREE_MAX_BYTES = 32 * 1024 * 1024
+_CODE_TOTAL_MAX_FILES = 8000
+_CODE_TOTAL_MAX_BYTES = 128 * 1024 * 1024
+
+
+def _python_no_file(tok: str) -> bool:
+    """``-m``/``-c`` (also inside a short-flag cluster, or glued) and ``-``: no script file."""
+    if tok == "-":
+        return True
+    if tok.startswith("-") and not tok.startswith("--"):
+        for ch in tok[1:]:
+            if ch in "cm":
+                return True
+            if ch in "WX":   # takes the rest of the token / the next one as its value
+                return False
+    return False
+
+
+def _node_no_file(tok: str) -> bool:
+    return tok in _NODE_NO_FILE or tok.startswith(("--eval=", "--print="))
+
+
+def _code_tree(scope: str, digest, complete: bool, unreadable: int, reason) -> dict:
+    return {"scope": scope, "digest": digest, "complete": bool(complete),
+            "unreadable": int(unreadable), "reason": reason}
+
+
+def _mcp_entry_file(spec) -> "tuple[str | None, str | None] | None":
+    """F-207: the file a local stdio MCP launch runs, as ``(path, reason)``, or None.
+
+    None means "not a local interpreter/script launch" - the server gets no ``code_tree``
+    key at all (remote url, non-stdio transport, npx/uvx/docker, ``python -m``, a system
+    binary). ``(None, "unresolved")``: a relative path with no absolute ``cwd`` (OpenClaw's
+    optional ``cwd`` server field - nothing else is read). ``(None, "not_file")``: the target
+    is missing, is not a regular file, or is a symlink. An absolute ``command`` that is a
+    symlink or a package launcher (npx, uvx, docker, ...) is None, never "not_file".
+    ``(path, None)``: fingerprint it. ``~`` is never expanded.
+    """
+    if not isinstance(spec, dict):
+        return None
+    transport = str(spec.get("transport") or "").strip().lower()
+    if transport not in ("", "stdio") or spec.get("url"):
+        return None
+    command = spec.get("command")
+    if not isinstance(command, str) or not command.strip():
+        return None
+    args = spec.get("args") or []
+    if not isinstance(args, list):
+        args = []
+    base = Path(command).name
+
+    target: "str | None" = None
+    if base in _ENTRY_INTERPRETERS or _PYTHON_CMD_RE.match(base):
+        if base in ("node", "nodejs"):
+            key, stop = "node", _node_no_file
+        elif base.startswith("python"):
+            key, stop = "python", _python_no_file
+        else:
+            key, stop = base, None
+        target = _args_pkg_core(key, args, _ENTRY_VALUE_FLAGS, _ENTRY_LEAD_SUBCOMMANDS,
+                                _RUNNER_LEAD_VALUE_MARKERS_BY_CMD, stop=stop)
+        if not target:      # None (-m/-c/-e) or "" (no script argument)
+            return None
+        if not os.path.isabs(target):
+            cwd = spec.get("cwd")
+            if not isinstance(cwd, str) or not os.path.isabs(cwd):
+                return None, "unresolved"
+            target = os.path.join(cwd, target)
+    elif os.path.isabs(command):
+        if base in _LAUNCHERS:
+            return None
+        try:
+            if pathprobe.is_symlink(command) or not pathprobe.is_file(command):
+                return None
+            real = os.path.realpath(command)
+        except OSError:
+            return None
+        if any(real == d or real.startswith(d + "/") for d in _SYSTEM_BIN_ROOTS):
+            return None
+        target = command
+    else:
+        return None
+
+    target = os.path.normpath(target)
+    try:
+        if pathprobe.is_symlink(target) or not pathprobe.is_file(target):
+            return None, "not_file"
+    except OSError:
+        return None, "not_file"
+    return target, None
+
+
+def _is_broad_dir(root: str, ctx) -> bool:
+    """True when walking ``root`` would sweep far more than one server's own folder."""
+    def rp(p) -> str:
+        return os.path.realpath(os.fspath(p))
+    real = rp(root)
+    if real == os.sep:
+        return True
+    if real in (rp(os.path.expanduser("~")), rp(tempfile.gettempdir())):
+        return True
+    home = getattr(ctx, "home", None)
+    if isinstance(home, (str, os.PathLike)):
+        hreal = rp(home)
+        if real == hreal or hreal.startswith(real.rstrip(os.sep) + os.sep):
+            return True
+    return False
+
+
+def _file_tree(path: str) -> dict:
+    """The scope-"file" fingerprint: the entry file alone, same fold as the tree walk."""
+    name = os.path.basename(path)
+    unreadable, complete, mark = 0, True, "unreadable"
+    try:
+        size = os.stat(path).st_size
+        if size > _CODE_TREE_MAX_BYTES:
+            mark, complete = f"{size}:uncovered", False
+        else:
+            h = hashlib.sha256()
+            with open(path, "rb") as fh:
+                for chunk in iter(lambda: fh.read(1 << 20), b""):
+                    h.update(chunk)
+            mark = f"{size}:{h.hexdigest()}"
+    except OSError:
+        unreadable = 1
+    fold = hashlib.sha256()
+    fold.update(name.encode("utf-8", "replace") + b"\x00" + mark.encode("utf-8")
+                + b"\n")
+    return _code_tree("file", fold.hexdigest()[:32], complete, unreadable, None)
+
+
+def _mcp_code_trees(ctx) -> dict:
+    """F-207: ``{server_name: code_tree}`` for every local stdio interpreter/script server.
+
+    ``code_tree`` is ``{"scope": "dir"|"file", "digest": str|None, "complete": bool,
+    "unreadable": int, "reason": None|"unresolved"|"not_file"|"broad_dir"|"budget"}`` - no
+    paths. Computed here and merged into ``mcp_detail`` by ``monitor.snapshot()`` ONLY, never
+    inside ``_mcp_detail_sig``, which ``sbom.py`` also calls and must not pay a tree walk for.
+
+    Root = the entry file's folder (scope "dir"); when that folder is too broad (see
+    ``_is_broad_dir``) only the entry file is fingerprinted (scope "file", reason
+    "broad_dir"). Past the run-wide budget a server gets ``digest: None, reason: "budget"``.
+    Never raises. See the module docstring for what this does NOT see.
+    """
+    from ..checks import _mcp_servers  # noqa: PLC0415 (avoid import-order coupling)
+    from ..collector import skill_tree_signature  # noqa: PLC0415 (leaf import, no cycle)
+
+    out: dict = {}
+    run_files = run_bytes = 0
+    servers = _mcp_servers(getattr(ctx, "config", None) or {}) or {}
+    for name in sorted(servers, key=str):
+        try:
+            resolved = _mcp_entry_file(servers[name])
+            if resolved is None:
+                continue
+            entry, reason = resolved
+            if entry is None:
+                out[name] = _code_tree("file", None, False, 0, reason)
+                continue
+            if run_files >= _CODE_TOTAL_MAX_FILES or run_bytes >= _CODE_TOTAL_MAX_BYTES:
+                out[name] = _code_tree("file", None, False, 0, "budget")
+                continue
+            root = os.path.dirname(entry)
+            if _is_broad_dir(root, ctx):
+                tree = _file_tree(entry)
+                tree["reason"] = "broad_dir"
+                out[name] = tree
+                run_files += 1
+                continue
+
+            if not any(pathprobe.is_file(os.path.join(root, m)) for m in _PROJECT_MARKERS):
+                # Not a project folder (`~/scripts/foo.py` and its unrelated siblings): the
+                # entry file alone. A normal state, so reason None - not a disclosure.
+                out[name] = _file_tree(entry)
+                run_files += 1
+                continue
+
+            def _prune(parts) -> bool:
+                return parts[-1] in _CODE_PRUNE_DIRS
+
+            def _keep(p, _entry=entry) -> bool:
+                if os.fspath(p) == _entry:
+                    return True
+                suffix = p.suffix.lower()
+                if suffix in _CODE_SUFFIXES or p.name in _CODE_NAMES:
+                    return True
+                if suffix:      # a known-non-code suffix: never even open it
+                    return False
+                try:
+                    if not pathprobe.is_file(p):    # FIFO/socket/device: never open() one
+                        return False
+                    with open(p, "rb") as fh:
+                        return fh.read(2) == b"#!"
+                except OSError:
+                    return True     # cannot tell: keep it, so it is counted as unreadable
+
+            gone: list = []
+            sig = skill_tree_signature(
+                Path(root), max_files=_CODE_TREE_MAX_FILES, max_bytes=_CODE_TREE_MAX_BYTES,
+                prune_dir=_prune, keep_file=_keep, unreadable_dirs=gone)
+            run_files += int(sig["files"])
+            run_bytes += int(sig["bytes"])
+            out[name] = _code_tree("dir", sig["digest"], sig["complete"], sig["unreadable"], None)
+        except (OSError, ValueError, RuntimeError):
+            out[name] = _code_tree("file", None, False, 0, "unresolved")
+    return out
+
+
+def _merge_mcp_code_trees(snap: dict, ctx, prev: "dict | None" = None) -> None:
+    """F-207: put each server's ``code_tree`` into ``snap["mcp_detail"]`` (``snapshot()`` only).
+
+    Merged here and not inside ``_mcp_detail_sig`` (which sbom.py also calls) so only the
+    monitor pays the tree walk. ``mcp_detail`` is a config dimension, so a config-blind run
+    carries the previous record - code_tree included - forward via ``_degrade_snapshot``.
+
+    ``last`` (only while this run has no digest - entry deleted/symlinked/unresolved, or
+    past the budget): the previous run's ``{"scope", "digest"}`` - or the one it was itself
+    carrying - so the record is not REBASED. Without it, delete-then-restore-with-new-code
+    compared the new code against a record that had already forgotten the old digest, and the
+    change was only ever a note.
+    """
+    before = prev.get("mcp_detail") if isinstance(prev, dict) else None
+    for srv, tree in _mcp_code_trees(ctx).items():
+        entry = snap["mcp_detail"].get(srv)
+        if not isinstance(entry, dict):
+            continue
+        if tree.get("digest") is None and isinstance(before, dict):
+            old = before.get(srv)
+            old = old.get("code_tree") if isinstance(old, dict) else None
+            if isinstance(old, dict):
+                if isinstance(old.get("digest"), str):
+                    tree["last"] = {"scope": old.get("scope"), "digest": old["digest"]}
+                elif isinstance(old.get("last"), dict):
+                    tree["last"] = old["last"]
+        entry["code_tree"] = tree
+
+
+def _note_mcp_code(note_members, capped, undetermined, no_prior) -> None:
+    """F-207: the three "RP8 declined to compare" notes, loudest first (caller's ``note_members``)."""
+    if capped:
+        note_members(
+            NOTE_INSPECTION_CAPPED,
+            f"For {len(capped)} local tool server(s), 'unchanged' cannot be confirmed for "
+            f"part of the code they run \u2014 some files could not be read, the folder was "
+            f"too broad or too large to cover in full, or the inspection budget ran out.",
+            capped)
+    if undetermined:
+        note_members(
+            NOTE_UNDETERMINED,
+            f"The code run by {len(undetermined)} local tool server(s) could not be compared "
+            f"\u2014 its entry file could not be located or is not a plain file, or the two "
+            f"records are not comparable, so a change to that code would not show.",
+            undetermined)
+    if no_prior:
+        note_members(
+            NOTE_NO_PRIOR_RECORD,
+            f"The code run by {len(no_prior)} local tool server(s) was not compared with last "
+            f"time \u2014 your saved record predates code tracking, so a change to those files "
+            f"would not show.",
+            no_prior)
+
+
 def _diff_mcp_servers(_mcp_pair, alerts, compare_config) -> None:
     """C-433: the diff arm for the configured MCP servers.
 
@@ -289,6 +660,9 @@ def _diff_mcp_servers(_mcp_pair, alerts, compare_config) -> None:
 
 def _diff_mcp_detail(
         _detail_pair,
+        _mcp_code_capped,
+        _mcp_code_no_prior,
+        _mcp_code_undetermined,
         _mcp_pkg_unknown,
         _mcp_surface_unknown,
         _mcp_tools_unknown,
@@ -298,9 +672,9 @@ def _diff_mcp_detail(
 ) -> None:
     """C-433: the `mcp_detail` dimension's diff arm - what each tool server launches and asks for.
 
-    Seven parameters for 156 lines: nearly everything it touches is its own. The three
-    `_mcp_*_unknown` sets are the caller's, mutated in place, so the notes they drive keep
-    the ordering the inline code had.
+    Ten parameters for ~230 lines: nearly everything it touches is its own. The
+    `_mcp_*_unknown` / `_mcp_code_*` sets are the caller's, mutated in place, so the notes
+    they drive keep the ordering the inline code had.
     """
     if compare_config and _detail_pair is not None:
         pd, cd = _detail_pair
@@ -457,4 +831,76 @@ def _diff_mcp_detail(
                     alerts.append(("INFO",
                                    f"MCP server '{name}' tool '{tool}' no longer appears "
                                    "in the observed tool surface (source: trajectory)."))
+            _trajectory_alerts.update(range(_traj_from, len(alerts)))
+
+            # RP8 - F-207: the CODE a local stdio server runs changed under an unchanged
+            # spec (RP1-RP7 compare the spec and the declared/observed tool surface, so a
+            # rewritten server.js is invisible to them). MEDIUM is a ceiling: the evidence
+            # is "these files differ", and an ordinary upgrade or rebuild produces exactly
+            # that - the alert asks for a re-review, it does not accuse.
+            #
+            # Gated on `code_tree` being a dict on BOTH sides with the same scope and a real
+            # digest on both - the absent-key-is-a-no-op idiom of args_pkg (B-279) and
+            # surface_tool_sigs (F-147): a baseline that predates code tracking, or one side
+            # that could not be resolved, is reported as a note, never as a change. An
+            # unreadable file never suppresses the alert; it only qualifies it.
+            #
+            # F-170: the evidence is the server's files, not the config file, so the alert
+            # must not be stamped with a config write's provenance - same exclusion as
+            # RP6/RP7 above.
+            p_ct = ps.get("code_tree")
+            c_ct = cs.get("code_tree")
+            _traj_from = len(alerts)
+            if isinstance(c_ct, dict):
+                _unread = c_ct.get("unreadable")      # a hand-edited string must not raise
+                _unread = _unread if isinstance(_unread, int) and _unread > 0 else 0
+                # The BASE to compare against: the previous digest, or - while the previous
+                # run had none (entry deleted/symlinked/over budget) - the digest it carried
+                # as `last`. (scope, digest), or None when there is nothing usable.
+                _base = None
+                if isinstance(p_ct, dict):
+                    _last = p_ct.get("last")
+                    if isinstance(p_ct.get("digest"), str):
+                        _base = (p_ct.get("scope"), p_ct["digest"])
+                    elif isinstance(_last, dict) and isinstance(_last.get("digest"), str):
+                        _base = (_last.get("scope"), _last["digest"])
+                if "code_tree" not in ps:
+                    _mcp_code_no_prior.add(name)
+                elif not isinstance(p_ct, dict):
+                    _mcp_code_undetermined.add(name)
+                elif not isinstance(c_ct.get("digest"), str):
+                    # This run has no digest: nothing to compare, and the reason says whether
+                    # that is "could not locate" (undetermined) or "ran out of budget".
+                    if c_ct.get("reason") == "budget":
+                        _mcp_code_capped.add(name)
+                    else:
+                        _mcp_code_undetermined.add(name)
+                elif _base is None:
+                    if "unresolved" in (p_ct.get("reason"),) or "not_file" in (p_ct.get("reason"),):
+                        _mcp_code_undetermined.add(name)
+                    else:
+                        _mcp_code_capped.add(name)  # previous run: run-wide budget, no digest
+                elif _base[0] != c_ct.get("scope"):
+                    _mcp_code_undetermined.add(name)
+                elif _base[1] != c_ct["digest"]:
+                    # "while its configuration stayed the same" is only true when it did: any
+                    # launch-spec / declared-surface change in this same diff makes it false.
+                    _spec_moved = (transport_changed or cmd_changed or args0_changed
+                                   or pkg_changed or p_url != c_url or p_scope != c_scope
+                                   or ps.get("env_keys") != cs.get("env_keys")
+                                   or p_tools != c_tools)
+                    _msg = (f"MCP server '{name}' code changed since the last check"
+                            + (", alongside the configuration change above."
+                               if _spec_moved else
+                               ": the files it runs changed while its configuration stayed "
+                               "the same.")
+                            + " Your earlier review of this tool no longer covers the "
+                            "current code; re-review it.")
+                    if _unread:
+                        _msg += (" Some of its files could not be read, so part of this "
+                                 "change may be a file becoming unreadable.")
+                    alerts.append(("MEDIUM", _msg))
+                elif (c_ct.get("complete") is not True or _unread
+                      or c_ct.get("reason") is not None):
+                    _mcp_code_capped.add(name)
             _trajectory_alerts.update(range(_traj_from, len(alerts)))

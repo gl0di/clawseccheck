@@ -41,7 +41,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
-from _distgrounding import SEALED_BUNDLES, require_dist
+from _distgrounding import SEALED_BUNDLES, declaration_regex, js_is_top_level, require_dist
 
 import _toolgrantoracle as oracle
 from clawseccheck import collector, skillprovenance, toolpolicy
@@ -92,14 +92,22 @@ process.stdout.write(JSON.stringify(rows));
 @functools.lru_cache(maxsize=None)
 def _locate(dist: Path, role: str) -> Path:
     pattern = _MODULES[role][0]
-    symbol = re.search(r"function (\w+)", pattern).group(1).encode()
-    rx = re.compile(pattern.encode(), re.M)
+    name = re.search(r"function (\w+)", pattern).group(1)
+    symbol = name.encode()
+    # C-811: statement-start (not line-start) in either dist spelling, and TOP LEVEL only --
+    # the minified dist (2026.11.11) puts a nested namesake after a `;` where the spaced one
+    # indented it out of the old `^` anchor's reach.
+    rx = declaration_regex(f"function {name}(")
     hits = []
     for path in sorted(dist.glob("*.mjs")):
         if path.name in SEALED_BUNDLES:
             continue
         data = path.read_bytes()
-        if symbol in data and rx.search(data):
+        if symbol not in data:
+            continue
+        text = data.decode("utf-8", "replace")
+        if any(js_is_top_level(text, m.start() + len(m.group(0)) - len(m.group(0).lstrip()))
+               for m in rx.finditer(text)):
             hits.append(path)
     assert len(hits) == 1, (
         f"{len(hits)} bundle(s) declare {pattern!r} ({[p.name for p in hits]}); the {role!r} "

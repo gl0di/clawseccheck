@@ -46,8 +46,12 @@ def test_the_two_new_tools_sit_after_skill_workshop_in_every_table_that_carries_
         toolgrant._CORE_TOOL_GROUPS["group:agents"],
         toolgrant._CORE_TOOL_PROFILES["coding"],
     ):
+        # C-811: 2026.11.11 split "skill_library" out of "skill_workshop" and the vendor puts it
+        # between them (read by execution on 2026.11.11 and 2026.11.12); the two 2026.10.1
+        # tools still follow it in the same order.
         i = table.index("skill_workshop")
-        assert table[i:i + 3] == ["skill_workshop", "skills_search", "skills_read"], table
+        assert table[i:i + 4] == ["skill_workshop", "skill_library", "skills_search",
+                                  "skills_read"], table
 
 
 def test_only_the_coding_profile_and_the_agents_groups_carry_them():
