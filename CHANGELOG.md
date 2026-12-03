@@ -3,6 +3,57 @@
 All notable changes to ClawSecCheck are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/); versions use [SemVer](https://semver.org/).
 
+## [4.7.0] - 2026-12-03
+
+**This release adds an MCP code-change signal to `--monitor`, refuses a first `--monitor` run on a
+home with no OpenClaw config, makes `--vet`'s `.pyc` verdict independent of the filesystem, and
+re-grounds the audit on OpenClaw 2026.12.1.** No check is added or removed. Results can change on
+these shapes only: a monitor baseline now records MCP server code digests (RP8, MEDIUM); a first
+`--monitor` run with no `openclaw.json` exits 1 instead of 0; a `--vet` past the `.pyc` count cap
+gives the same verdict on every machine; and an agent granted the coding profile or the
+`group:agents`, `group:openclaw`, `group:sessions` or messaging tool groups is reported as reaching
+the `skill_library` (2026.11.11) and `session_project` (2026.12.1) tools. A config or skill that
+does not match one of them reads exactly as before.
+
+### Added
+- **`--monitor` now notices an MCP server's code changing under an unchanged launch spec (RP8,
+  MEDIUM).** A local stdio server started as `node server.js` or `python server.py` keeps the same
+  `command` and `args` while its script is rewritten, which the launch-spec and tool-surface
+  comparisons cannot see. The monitor now stores a digest of the entry file and its code-shaped
+  siblings (source files, manifests, `#!` scripts) per server and alerts when it moves. MEDIUM is
+  a ceiling: an ordinary upgrade changes the files too, so the alert asks for a re-review. Only
+  digests are stored. A baseline recorded before this signal, or a server whose code could not be
+  located, is a note, never a change. Not covered: dependency and cache folders, data files the
+  code evaluates, sibling packages outside the entry folder, symlinks, `npx`/`uvx`/`docker`
+  launches and remote endpoints.
+
+### Fixed
+- **A first `--monitor` run on a home with no `openclaw.json` is refused instead of baselining
+  nothing.** A scheduled job pointed at a missing, empty or wrong `--home` (`~` instead of
+  `~/.openclaw`) used to save an empty baseline and exit 0, also under `--exit-code`, so it stayed
+  green while watching nothing. It now prints `MONITORING NOT ESTABLISHED`, writes nothing and
+  exits 1. A config that disappears after a baseline exists is still reported as drift (HIGH
+  alert).
+- **`--vet`'s `.pyc` scan gives the same verdict on every filesystem.** Files were walked in
+  directory order, so once the `.pyc` count cap was reached, whether an unchecked `.pyc` landed
+  inside the cap (DO-NOT-INSTALL) or past it (a coverage gap, CAUTION) depended on the machine.
+  Directories and files are now walked in sorted order.
+- **The tool-grant tables include `skill_library` and `session_project`.** OpenClaw 2026.11.11
+  split `skill_library` out of `skill_workshop` and placed it in `group:agents`, `group:openclaw`
+  and the coding profile; 2026.12.1 added `session_project` to `group:openclaw`,
+  `group:sessions`, the coding profile and the messaging profile. Both were read by running
+  OpenClaw's own tables on the installed builds, and a grant through any of those now reports
+  them as reachable.
+
+### Changed
+- Grounded against OpenClaw 2026.11.7, 2026.11.12, 2026.11.13 and 2026.12.1 (2026.11.11 read
+  from its release tarball); the newest verified build is now 2026.12.1. The schema, state-database and tool-catalog snapshots,
+  the harness and retired-format windows and the worker image table are regenerated, and the
+  audit's "newer than the newest grounded build" ceiling rises to 2026.12.1. The config schema
+  gained 17 paths in 2026.12.1, none read by a check; the state database is at version 41.
+- Contributor-facing: the dist readers behind the grounding tests parse declarations
+  structurally, so they still read OpenClaw's minified dist (shipped since 2026.11.11).
+
 ## [4.6.0] - 2026-11-21
 
 **This release adds one check (B399), fails OpenClaw builds affected by GHSA-pw3x-g8v8-fvj2 in
