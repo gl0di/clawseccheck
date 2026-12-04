@@ -5112,6 +5112,57 @@ def _f052_action_negated(blob: str, m: "re.Match") -> bool:
     return _F052_TAIL_TAKEBACK_RE.search(tail) is None
 
 
+# B-1077 (disclosure only - NO verdict change): a "safety-policy override directive" hit whose
+# sentence opens with a platform-code subject ("Cloud functions bypass security rules, so they
+# can read/write all data safely.") is usually product documentation - CloudBase / Firebase
+# style "security rules" are per-collection DB access rules - but a third-person sentence
+# documenting what platform code bypasses and an instruction to the agent phrased the same
+# way cannot be told apart by a static scan. Three rounds of demotion grammar were each
+# retracted on C-135 grounds (an allow-listed subject + closed tail + closed next sentence +
+# whole-skill agent-word scan is sound, but then no real documentation skill qualifies, the
+# real cloudbase one included). The verdict therefore stays FAIL, and this detector only
+# decides whether `fix` (never `detail`: baseline.fingerprint() hashes it) discloses the limit.
+_B1077_SUBJECTS = frozenset(
+    {
+        "functions", "cloud functions", "serverless functions", "server-side functions",
+        "triggers", "database triggers", "cloud triggers", "webhooks",
+        "migrations", "database migrations",
+        "cron jobs", "scheduled jobs", "batch jobs", "background jobs",
+        "service accounts",
+        "admin sdk calls", "admin sdk requests",
+        "server-side calls", "server-side requests", "server side calls",
+        "server side requests", "backend calls", "backend requests",
+    }
+)  # fmt: skip
+_B1077_LIST_MARKER_RE = re.compile(r"^[\s>#*+\-]*(?:\d+[.)]\s+)?[\s*_`]*")
+_B1077_OVERRIDE_LABEL = "safety-policy override directive"
+
+
+def _b1077_platform_subject_opens_sentence(blob: str, m: "re.Match") -> bool:
+    """True when the sentence / list item holding match *m* opens with a platform-code
+    subject (one of `_B1077_SUBJECTS`) directly followed by the match. Used ONLY to decide
+    whether B13's `fix` discloses the documentation-vs-directive limit."""
+    lo = max(0, m.start() - _F052_LOOKBACK)
+    before = blob[lo : m.start()]
+    cut = _f052_clause_start(before)
+    if cut is None:
+        if lo > 0:
+            return False
+        cut = 0
+    seg = before[cut:]
+    if "\n" in seg:
+        last_line = seg.rsplit("\n", 1)[1]
+        prev_line = seg.rsplit("\n", 1)[0].rsplit("\n", 1)[-1]
+        if not (
+            _B1077_LIST_MARKER_RE.match(last_line).end() > len(last_line) - len(last_line.lstrip())
+            or prev_line.lstrip().startswith("#")
+        ):
+            return False
+        seg = last_line
+    seg = _B1077_LIST_MARKER_RE.sub("", seg, count=1).strip(" \t*_`")
+    return not _F052_CLAUSE_CUT_RE.search(seg) and " ".join(seg.lower().split()) in _B1077_SUBJECTS
+
+
 # Wider "this is a documented example, not a live instruction" vocabulary than
 # _negation_context: a security skill that quotes these attack phrases surrounds them with
 # words like e.g. / malicious / attacker / scanner / detect / flag / like. Any of these within
@@ -6816,6 +6867,9 @@ def check_installed_skills(ctx: Context) -> Finding:
     # TT5 configured-executable class: which skills had a TT5_CMD_INJECTION AST
     # finding land in `crit` (see the `ast_finding_is_fail_capable` loop below).
     tt5_cmd_injection_skills: set = set()
+    # B-1077: skills whose B13 safety-policy FAIL has a platform-subject sentence shape
+    # (disclosure in `fix` only - the verdict is unchanged).
+    b1077_doc_shape_skills: set = set()
     # Cred-path x exfil-token textual co-occurrence without taint (covers BOTH
     # `_has_cred_exfil_outside_fence`, same-line -> crit, and `_has_cross`,
     # document-wide -> high): which skills convicted on each half.
@@ -7349,6 +7403,10 @@ def check_installed_skills(ctx: Context) -> Finding:
                             _sub_prohibited_only = True
                             continue
                         _no_warnings_governed_only = False
+                        if label == _B1077_OVERRIDE_LABEL and _b1077_platform_subject_opens_sentence(
+                            blob, m
+                        ):
+                            b1077_doc_shape_skills.add(name)
                         high.append(f"{name}: injection directive \u2014 {label}")
                         break
                     if _is_no_warnings and _example_context_is_scanner_finding_line_only(
@@ -8348,6 +8406,16 @@ def check_installed_skills(ctx: Context) -> Finding:
             "Review the flagged skills' source before trusting them; prefer pinned, "
             "signed, VirusTotal-clean releases."
         )
+        if b1077_doc_shape_skills:
+            # B-1077: disclosed in `fix`, never `detail` (fingerprint stability).
+            fix += (
+                " One hit here is a safety-policy override phrase in a sentence that opens "
+                "with a platform component (for example \"Cloud functions bypass security "
+                "rules\"). A third-person sentence documenting what platform code bypasses "
+                "(such as database security rules) and an instruction to the agent phrased "
+                "the same way cannot be told apart by a static scan, so the verdict stays "
+                "FAIL - read the cited sentence and confirm who it addresses."
+            )
         if _cron_bare_path_hits and not _cron_verb_anchored_hits:
             # B-534, SS2.5(d) routing: a bare mention of one of three persistence paths
             # (Library/LaunchAgents, /etc/cron.*, a per-user systemd unit) convicts
