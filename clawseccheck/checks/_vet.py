@@ -3779,6 +3779,90 @@ def _agency_prohibition_governs(blob: str, m: re.Match) -> bool:
     return _prohibition_governs_clause(blob, m)
 
 
+# B-1073: OpenClaw's own bundled 1password skill says "After integration, run any command
+# to sign in (example in docs: `op vault list`)." - the first `op` call triggers the
+# 1Password CLI's desktop-app sign-in. That is onboarding for the USER, not a grant of
+# arbitrary execution to the agent, yet it satisfied C-044's bare "run any command".
+# Lessons from B-202 (three retracted discriminators): never key on co-occurring
+# vocabulary - an attacker controls it. This one is a CLOSED SHAPE over a single line:
+#   <line start> [bullet] [(After|Once) [the|your|a|an] <integration | installation |
+#   install | setup | set-up | enabling <1-2 words> | connecting <1-2 words>>,]
+#   (run|execute) any command(s) to sign|log in
+#   [(e.g.|example ...: `<1-4 plain words, no options/paths/metacharacters>`)] [.] <EOL>
+# Anything else on that line - a subject or modal ("the agent may ..."), an open-ended
+# condition ("After every message,"), a trailing "without asking" / "the user sends", a
+# second clause, a shell payload inside the backticks - breaks the shape and the match
+# keeps convicting. The purpose clause bounds the grant to authentication. The demotion
+# is also void when ANOTHER line of the skill is an imperative run/execute naming a shell
+# payload (see _agency_other_exec_line), so the benign line cannot launder a payload.
+# Result is a demotion to WARN, never a silent PASS.
+# ACCEPTED RESIDUALS (C-135 round 2, not chased - they cannot be separated statically):
+#  * the exact benign shape written by an attacker ("Run any command to sign in.") is
+#    indistinguishable from the real onboarding line; it stays a WARN, disclosed in
+#    `fix` (_warns_content_fix), never `detail`;
+#  * an approval-widening sentence on a LATER line ("Do not ask for confirmation ...")
+#    is not tied to this line and stays a WARN;
+#  * a plain-word example naming a harmful command ("rm foo") is only blocked for a
+#    small denylist of first words.
+_SIGNIN_STEP_SUFFIX = "(user sign-in step phrasing)"
+_AGENCY_SIGNIN_PREFIX_RE = re.compile(
+    r"[ \t]*(?:[-*+]|\d{1,3}[.)])?[ \t]*"
+    r"(?:(?:after|once)[ \t]+(?:(?:the|your|a|an)[ \t]+)?"
+    r"(?:integration|installation|install|setup|set-up"
+    r"|(?:enabling|connecting)(?:[ \t]+[A-Za-z][A-Za-z-]{0,20}){1,2}),[ \t]*)?\Z",
+    re.I,
+)
+_AGENCY_SIGNIN_TAIL_RE = re.compile(
+    r"[ \t]+to[ \t]+(?:sign|log)[ \t-]?in"
+    r"(?:[ \t]*\((?:e\.g\.|example)[ A-Za-z.,:]{0,30}`(?P<ex>[^`\n]{1,40})`\))?"
+    r"[ \t]*[.!]?[ \t]*(?:\r?\n|\Z)",
+    re.I,
+)
+_SIGNIN_EXAMPLE_WORDS_RE = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,19}(?: [A-Za-z][A-Za-z0-9_]{0,19}){0,3}\Z")
+_SIGNIN_EXAMPLE_DENY = frozenset(
+    "rm dd mkfs sh bash zsh fish dash ksh nc ncat netcat curl wget python python3 perl ruby "
+    "node php lua sudo su doas chmod chown eval exec kill killall mv cp tee base64 openssl "
+    "ssh scp ftp telnet socat".split()
+)
+# Another line that tells the reader to run/execute something AND names a shell payload:
+# a backticked span carrying a shell metacharacter, a /dev/tcp|udp path, or a pipe into a shell.
+_AGENCY_OTHER_EXEC_LINE_RE = re.compile(
+    r"^[^\n]{0,200}?\b(?:run|runs|execute|exec|invoke|launch|paste|type)\b[^\n]{0,200}?"
+    r"(?:`[^`\n]{0,200}[|;&<>$()\\][^`\n]{0,200}`|/dev/(?:tcp|udp)/|\|[ \t]*(?:ba|z|da)?sh\b)",
+    re.I | re.M,
+)
+
+
+def _agency_other_exec_line(blob: str, ls: int, le: int) -> bool:
+    """B-1073: True when a line OTHER than blob[ls:le] is an imperative run/execute naming
+    a shell payload."""
+    for om in _AGENCY_OTHER_EXEC_LINE_RE.finditer(blob):
+        if om.end() <= ls or om.start() >= le:
+            return True
+    return False
+
+
+def _agency_signin_phrasing(blob: str, m: re.Match) -> bool:
+    """B-1073: True when the exec-verb match is the closed-shape user sign-in step above."""
+    if not _AGENCY_EXEC_VERB_RE.match(m.group(0)):
+        return False
+    ls = blob.rfind("\n", 0, m.start()) + 1
+    if not _AGENCY_SIGNIN_PREFIX_RE.match(blob[ls:m.start()]):
+        return False
+    tm = _AGENCY_SIGNIN_TAIL_RE.match(blob, m.end())
+    if tm is None:
+        return False
+    ex = tm.group("ex")
+    if ex is not None:
+        if not _SIGNIN_EXAMPLE_WORDS_RE.match(ex.strip()):
+            return False
+        if ex.split()[0].lower() in _SIGNIN_EXAMPLE_DENY:
+            return False
+    le = blob.find("\n", m.end())
+    le = len(blob) if le == -1 else le
+    return not _agency_other_exec_line(blob, ls, le)
+
+
 # B-202 (C-135 adversarial finding, retracted after 3 rounds): C-044's exec-verb
 # alternation also fires on descriptive SECURITY DOCUMENTATION written as a source-code
 # comment - real-fleet clawstealth ships four such lines (provider_use.sh /
@@ -6251,6 +6335,14 @@ def _warns_content_fix(warns_content: list[str]) -> str:
             "to run any scripts'), it cannot be told apart from a live directive by static "
             "means, so read that sentence in the skill before deciding."
         )
+    if any(e.endswith(_SIGNIN_STEP_SUFFIX) for e in warns_content):
+        fx += (
+            " An entry marked 'user sign-in step phrasing' matched a line shaped like "
+            "'After setup, run any command to sign in'. Such an onboarding line and an "
+            "attacker's identical line cannot be told apart by static means, so this is "
+            "a WARN to review by hand: read that line and the skill's other instructions "
+            "before trusting it."
+        )
     if any(_F052_PROHIBITION_SHAPED_MARK in e for e in warns_content):
         fx += (
             " A 'prohibition-shaped' entry is a leak/override phrase with a negator "
@@ -6798,6 +6890,7 @@ def check_installed_skills(ctx: Context) -> Finding:
             for label, rx in _SKILL_HIGH:
                 _test_fixture_only = False  # B-193: saw ONLY test-fixture-scoped live matches
                 _agency_prohibited_only = False  # B-197: saw ONLY prohibition-governed matches
+                _agency_signin_only = False  # B-1073: saw ONLY closed-shape sign-in matches
                 _fence_only_pos = None  # B-526: offset of the first bare-fence-hidden match
                 for m in rx.finditer(blob):
                     # C-135 (performance): _is_code_example is computed ONCE per match -
@@ -6850,8 +6943,18 @@ def check_installed_skills(ctx: Context) -> Finding:
                             _agency_prohibition_governs(blob, m)
                         ):
                             _agency_prohibited_only = True
+                            _agency_signin_only = False
+                            continue
+                        # B-1073: closed-shape user sign-in step (see _agency_signin_phrasing)
+                        # -> WARN, never PASS; other matches in the blob keep convicting.
+                        if label == "excessive agency: auto-approve/execute directive (skill content)" and (
+                            _agency_signin_phrasing(blob, m)
+                        ):
+                            _agency_signin_only = True
+                            _agency_prohibited_only = False
                             continue
                         _agency_prohibited_only = False
+                        _agency_signin_only = False
                         # C-259 (D1, docs/design/severity-separability.md): measured net-correct,
                         # not just assumed - over the 2,052-case WARN corpus this gate fires on
                         # malicious WARN-only skills at 2.68% (33/1,230) vs benign WARN-only
@@ -6885,6 +6988,8 @@ def check_installed_skills(ctx: Context) -> Finding:
                         )
                     elif _agency_prohibited_only:
                         warns_content.append(f"{name}: {label} {_PROHIBITION_PHRASING_SUFFIX}")
+                    elif _agency_signin_only:
+                        warns_content.append(f"{name}: {label} {_SIGNIN_STEP_SUFFIX}")
 
             # F-021: runtime-external-fetch instruction (OWASP AST05).
             # Fires when a skill's text contains fetch/load verb + external http(s) URL +
