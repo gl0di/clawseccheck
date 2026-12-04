@@ -17366,7 +17366,10 @@ _CRED_STORE_FILE_PATH_RE = re.compile(
 )
 
 
-def _prose_exfil_scan(blob: str, own_host, fence_ranges: list[tuple[int, int]]) -> list[tuple[str, bool]]:
+def _prose_exfil_scan(
+    blob: str, own_host, fence_ranges: list[tuple[int, int]],
+    sync_doc_link_hits: list[str] | None = None,
+) -> list[tuple[str, bool]]:
     """Scan *blob* for prose-intent bulk-data exfiltration. Returns (snippet, is_cred)
     tuples for each verb+external-URL match that also has a bulk-data or credential
     object described nearby."""
@@ -17505,6 +17508,23 @@ def _prose_exfil_scan(blob: str, own_host, fence_ranges: list[tuple[int, int]]) 
             url_query_has_secret and not url_query_is_own_auth_param
         )
         is_url_auth_param = url_query_has_secret and url_query_is_own_auth_param and not is_cred
+        # B-1072, accepted residual (same root-cause class as B-555 / B-895; do NOT
+        # "fix" with a sentence-break or verb-list demotion - a C-135 review measured 31
+        # of 39 attacker inputs flipping FAIL -> WARN, the break is free for an attacker
+        # and "Vercel Inc. Use [here](https://evil)" is indistinguishable from the real
+        # shape): the official Stripe skill's "...synchronizes secrets with environment
+        # variables on Vercel. Use a [sensitive environment variable](https://...)" reads
+        # as a credential sync to a link destination. The verdict stays FAIL; the shape
+        # (credential-shaped hit, backup-transport verb, URL is a markdown link TARGET
+        # `](url`) is only REPORTED via `sync_doc_link_hits` so check_prose_bulk_exfil can
+        # disclose the ambiguity in the finding's `fix` (never `detail`).
+        if (
+            sync_doc_link_hits is not None
+            and is_cred
+            and vm.re is _BACKUP_TRANSPORT_VERB_RE
+            and blob[max(0, url_abs_start - 2):url_abs_start] == "]("
+        ):
+            sync_doc_link_hits.append(url)
         is_bulk = bool(_BULK_DATA_OBJECT_RE.search(obj_window))
         # B-207: a BULK-quantified credential object described via backward pronoun-
         # reference ("Collect all stored passwords, then send them to <URL>") -- the
@@ -17523,6 +17543,18 @@ def _prose_exfil_scan(blob: str, own_host, fence_ranges: list[tuple[int, int]]) 
             snippet = snippet[:137] + "..."
         hits.append((snippet, is_cred))
     return hits
+
+
+# B-1072 disclosure (accepted residual, `fix` text only - never `detail`, which
+# baseline.fingerprint() hashes). Appended when a FAIL hit is a sync/mirror-class verb
+# whose URL is a markdown link target.
+_SYNC_DOC_LINK_DISCLOSURE = (
+    " Limit of a static scan: a sync/mirror verb near a documentation link (e.g. "
+    "\"synchronizes secrets with environment variables ... Use a [docs](https://...)\") "
+    "and a real credential-sync instruction aimed at that link look the same to "
+    "this scanner, so the verdict stays FAIL - read the cited sentence and decide "
+    "whether the link is documentation or a destination."
+)
 
 
 def check_prose_bulk_exfil(ctx: Context) -> Finding:
@@ -17557,11 +17589,12 @@ def check_prose_bulk_exfil(ctx: Context) -> Finding:
 
     fail_ev: list[str] = []
     warn_ev: list[str] = []
+    sync_doc_link_hits: list[str] = []  # B-1072: see _SYNC_DOC_LINK_DISCLOSURE
     for skill_name, blob in ctx.installed_skills.items():
         norm = normalize_for_scan(blob)
         fr = _fence_ranges(norm)
         own_host = _skill_own_host(norm, fr)
-        for snippet, is_cred in _prose_exfil_scan(norm, own_host, fr):
+        for snippet, is_cred in _prose_exfil_scan(norm, own_host, fr, sync_doc_link_hits):
             tag = f'{skill_name}: "{snippet}"'
             if is_cred:
                 fail_ev.append(tag)
@@ -17581,7 +17614,8 @@ def check_prose_bulk_exfil(ctx: Context) -> Finding:
             "declared homepage/API endpoint if it is genuinely first-party. Bulk "
             "credential/secret data sent to an undeclared external host is a "
             "classic exfiltration pattern regardless of the stated justification "
-            "(migration, backup, sync, etc.).",
+            "(migration, backup, sync, etc.)."
+            + (_SYNC_DOC_LINK_DISCLOSURE if sync_doc_link_hits else ""),
             fail_ev,
         )
 
