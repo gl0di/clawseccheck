@@ -205,10 +205,11 @@ _IDENTITY_TARGETS = ("SOUL.md",)  # minimal - the single file that defines the a
 # row is not exempt from this gate merely because it is more precise than a version-only
 # one - precision does not change what it discloses.
 #
-# Last swept: 2026-11-20 against the vendor repository's own advisory endpoint (689 distinct
+# Last swept: 2026-12-05 against the vendor repository's own advisory endpoint (689 distinct
 # advisory ids on the core npm package, 691 range rows; 723 published advisories over every
 # package of the repository; newest published 2026-11-19, GHSA-pw3x-g8v8-fvj2, the one id new
-# since the 2026-10-30 sweep, and the only one published as two ranges). The global GitHub advisory database lags it and missed a whole batch, so it is
+# since the 2026-10-30 sweep, and the only one published as two ranges; nothing new since the
+# 2026-11-20 sweep). The global GitHub advisory database lags it and missed a whole batch, so it is
 # not a sweep source. From 2026.6.6 up this table holds EVERY published advisory on the core
 # npm package (71 rows, titles as published); below that it is a curated subset, so the id
 # list for an old build is a lower bound, not a census. Checked against that sweep, a row's

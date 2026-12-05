@@ -244,7 +244,10 @@ ORACLE_MIN = (2026, 9, 5)
 #: 2026.11.13 equals the 2026.11.12 one on all 779 rows; only its ``build`` stamp moves.
 #: Moved again to 2026.12.1 on 2026-12-02: the battery regenerated on the installed 2026.12.1
 #: equals the 2026.11.13 one on all 779 rows; only its ``build`` stamp moves.
-ORACLE_MAX = (2026, 12, 1)
+#: Moved again to 2026.12.3 on 2026-12-05: the battery regenerated on the installed 2026.12.3
+#: equals the 2026.12.1 one on all 779 rows; only its ``build`` stamp moves. 2026.12.2 was never
+#: installed here and is inside the window by interpolation only.
+ORACLE_MAX = (2026, 12, 3)
 
 #: C-804: from this build an OpenAI model id matching the vendor's pre-GPT-5 pattern no longer
 #: implies the Codex harness. The pattern is the vendor's, verbatim.
