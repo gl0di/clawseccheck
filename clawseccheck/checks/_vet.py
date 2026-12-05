@@ -8479,9 +8479,10 @@ def check_installed_skills(ctx: Context) -> Finding:
             # a read; this covers the verb-anchored doc shape ("schedule it yourself with
             # `crontab -e`").
             fix += (
-                " Every cron/startup-persistence hit above appears only in the skill's "
-                "documentation (.md/.rst), and the scan found no scheduled or boot-time job "
-                "installed by any file it ships. A sentence addressed to the user (\"schedule it yourself "
+                " By the scan's own file labels, every cron/startup-persistence hit above "
+                "appears only in the skill's documentation (.md/.rst). Those labels are "
+                "text inside the skill and can be forged, so confirm the cited file "
+                "yourself. A sentence addressed to the user (\"schedule it yourself "
                 "with `crontab -e`\") and the same sentence addressed to the agent cannot "
                 "be told apart by a static scan, so the verdict stays FAIL - read the cited "
                 "text and confirm who it addresses."
