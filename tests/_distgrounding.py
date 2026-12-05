@@ -67,7 +67,14 @@ from _realhome import REAL_HOME
 DIST_OVERRIDE_ENV = "CSC_OPENCLAW_DIST"
 
 
-def _openclaw_dist_root(env: "dict[str, str] | None" = None) -> Path:
+#: The npm global package root the default dist lives under (before C-583 this was the
+#: whole default). Since OpenClaw 2026.12.3 it may carry a launcher marker that names the
+#: package actually served (B-1124); see :func:`_openclaw_dist_root`.
+NPM_OPENCLAW_ROOT = REAL_HOME / ".npm-global" / "lib" / "node_modules" / "openclaw"
+
+
+def _openclaw_dist_root(env: "dict[str, str] | None" = None,
+                        npm_root: "Path | None" = None) -> Path:
     """:data:`OPENCLAW_DIST`'s value: the real installed dist, or the test-only override.
 
     ``env`` defaults to the real environment; a test passes a plain ``dict`` so both
@@ -80,17 +87,27 @@ def _openclaw_dist_root(env: "dict[str, str] | None" = None) -> Path:
     ``REAL_HOME``, never ``Path.home()``, for the fallback — ``conftest`` redirects
     ``$HOME`` for the session, so ``Path.home()`` would find no dist and skip every
     grounding test vacuously (B-519).
+
+    B-1124: when the npm root carries OpenClaw's launcher marker (the 2026.12.3
+    git-install layout), the default follows it through the SAME helper the package uses
+    (``deptree.follow_launcher_marker``), so this grounds against the build that is
+    served rather than the stale npm copy left behind. No marker, or a marker that cannot
+    be verified: the old npm-root default. ``npm_root`` is injectable for tests.
     """
     if env is None:
         env = os.environ
     override = env.get(DIST_OVERRIDE_ENV)
     if override:
         return Path(override)
-    return REAL_HOME / ".npm-global" / "lib" / "node_modules" / "openclaw" / "dist"
+    from clawseccheck.deptree import follow_launcher_marker  # noqa: PLC0415
+
+    root = NPM_OPENCLAW_ROOT if npm_root is None else Path(npm_root)
+    followed = follow_launcher_marker(root, "openclaw")
+    return (followed if followed is not None else root) / "dist"
 
 
-#: When :data:`DIST_OVERRIDE_ENV` is unset, byte-identical to the path this was hard-coded
-#: to before CLAWSECCHECK-C-583.
+#: When :data:`DIST_OVERRIDE_ENV` is unset and the npm root has no launcher marker,
+#: byte-identical to the path this was hard-coded to before CLAWSECCHECK-C-583.
 OPENCLAW_DIST = _openclaw_dist_root()
 
 
