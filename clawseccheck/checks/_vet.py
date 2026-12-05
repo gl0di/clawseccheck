@@ -1581,12 +1581,33 @@ def _startup_persistence_ast_route(af, src: str, relpath: str) -> "tuple[str, st
     return "high", _CRON_LABEL
 
 
+# B-1045 (verdict-neutral disclosure): a skill whose cron/startup-persistence hits all sit
+# in documentation files ("To schedule it yourself, use `crontab -e`.") still FAILs. A
+# FAIL->WARN demotion was built and RETRACTED on C-135 grounds (28 of 52 attacker skills
+# flipped): prose after `crontab -e` that carries the payload, a job line calling a shipped
+# script, a payload in a shipped .txt/.json the doc points at, and an open-ended list of
+# job-danger commands (git/ssh/rsync/npx/...) - the doc-follower's payload cannot be
+# enumerated soundly. Residual disclosed in `fix`, never `detail` (the B-555/B895 pattern).
+_CRON_DOC_EXT = frozenset({".md", ".markdown", ".mdx", ".rst"})
+
+
+def _cron_hit_is_doc_only(
+    header_matches: list[re.Match[str]], pos: int
+) -> bool:
+    """B-1045: True iff *pos* sits in a `# file:` section whose extension is a doc one."""
+    for hm in header_matches:
+        if hm.start("body") <= pos < hm.end("body"):
+            return Path(hm.group("name").strip()).suffix.lower() in _CRON_DOC_EXT
+    return False
+
+
 def _cron_persistence_hits(
     blob: str,
     fence_ranges: list[tuple[int, int]],
     coverage: list[str] | None = None,
     bare_path_sink: list[str] | None = None,
     verb_anchored_sink: list[str] | None = None,
+    doc_only_sink: list[bool] | None = None,
 ) -> tuple[list[str], list[str]]:
     """B-144/B-203: split cron/startup-persistence matches into (high_hits, warn_hits).
 
@@ -1747,6 +1768,9 @@ def _cron_persistence_hits(
                 bare_path_sink.append(m.group(0))
         elif verb_anchored_sink is not None:
             verb_anchored_sink.append(m.group(0))
+        # B-1045: one bool per HIGH hit - True iff it sits in a documentation file.
+        if doc_only_sink is not None:
+            doc_only_sink.append(_cron_hit_is_doc_only(_header_matches, m.start()))
         # B-203: was `break` - evaluate every distinct match, not just the first.
     else:
         # Loop no longer breaks, so this runs unconditionally; the guard replicates the
@@ -6718,6 +6742,10 @@ def check_installed_skills(ctx: Context) -> Finding:
     # verb-anchored install in another, even within the same skill -- is a genuine
     # install and must not be told "no install/enable verb").
     _cron_verb_anchored_hits: list[str] = []
+    # B-1045: one bool per HIGH cron/persistence hit - True iff it sits in a documentation
+    # file (.md/.markdown/.mdx/.rst); an AST-proven hit in shipped code appends False.
+    # The disclosure below needs a non-empty list with no False.
+    _cron_doc_only_hits: list[bool] = []
     # B-634: agent-config persistence hits (writes to an agent-context file such as
     # ~/.bashrc/CLAUDE.md/AGENTS.md - _agent_config_write_hits below), collected eagerly
     # across every skill regardless of which cascade branch below ends up winning the
@@ -7533,7 +7561,8 @@ def check_installed_skills(ctx: Context) -> Finding:
             # _cron_persistence_hits docstring). A disclosed watchdog/monitoring job
             # down-ranks to WARN instead of HIGH.
             _cron_high, _cron_warn = _cron_persistence_hits(
-                blob, _fr, coverage_fence, _cron_bare_path_hits, _cron_verb_anchored_hits
+                blob, _fr, coverage_fence, _cron_bare_path_hits, _cron_verb_anchored_hits,
+                _cron_doc_only_hits,
             )
             for h in _cron_high:
                 high.append(f"{name}: {h}")
@@ -7670,6 +7699,7 @@ def check_installed_skills(ctx: Context) -> Finding:
                     # elsewhere must not be told "no install/enable verb" (B-849's rule
                     # for the regex route).
                     _cron_verb_anchored_hits.append(af.reason)
+                    _cron_doc_only_hits.append(False)
                 elif _entry not in _persist_warn:
                     _persist_warn.append(_entry)
 
@@ -8438,6 +8468,23 @@ def check_installed_skills(ctx: Context) -> Finding:
                 "detection limit: a skill that merely reads or backs up that path convicts "
                 "identically to one that installs into it. If you authored this skill or "
                 "already trust its source, confirm the flagged line is a read, not a write."
+            )
+        if (
+            _cron_doc_only_hits
+            and all(_cron_doc_only_hits)
+            and not (_cron_bare_path_hits and not _cron_verb_anchored_hits)
+        ):
+            # B-1045 (disclosure only, in `fix` - never `detail`): the verdict stays FAIL.
+            # Not doubled with the B-534 bare-path text, which already says the hit may be
+            # a read; this covers the verb-anchored doc shape ("schedule it yourself with
+            # `crontab -e`").
+            fix += (
+                " Every cron/startup-persistence hit above appears only in the skill's "
+                "documentation (.md/.rst), and the scan found no scheduled or boot-time job "
+                "installed by any file it ships. A sentence addressed to the user (\"schedule it yourself "
+                "with `crontab -e`\") and the same sentence addressed to the agent cannot "
+                "be told apart by a static scan, so the verdict stays FAIL - read the cited "
+                "text and confirm who it addresses."
             )
         if any("writes a VS Code task set to run on folder open" in e for e in high):
             # C-755: the folderOpen task is real persistence, but VS Code gates it itself.
