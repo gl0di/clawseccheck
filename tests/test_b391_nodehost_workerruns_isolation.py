@@ -241,6 +241,7 @@ def test_default_image_is_named_per_measured_build():
         "2026.11.13": "node:24.22.1-slim",
         "2026.12.1": "node:24.22.1-slim",
         "2026.12.3": "node:24.22.1-slim",
+        "2026.12.10": "node:24.22.1-slim",
     }
     from clawseccheck.checks._config import _NODE_WORKER_DEFAULT_IMAGE_BY_BUILD as table
     # the table is EXACTLY these measured builds -- no row was added on an inference
