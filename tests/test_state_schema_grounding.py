@@ -1015,6 +1015,12 @@ _B909_TRAJECTORY_SIDECAR_STRIPPED_SHAPE = (
     "_TRAJECTORY_RUNTIME_EVENTS_DIFFERENT_DB site) carries. Still absent from the state "
     "snapshot for the same different-database reason, so still LEGACY_TABLE."
 )
+_B1130_WAL_WATCH_DECOY = (
+    "a deliberately generic, single-column table (`t`) in a bare tmp_path SQLite file that "
+    "test_b1130_watch_selfscan creates only to keep a `-wal` sidecar on disk while the watcher "
+    "(--watch) is pointed at it -- a synthetic test database, never opened through "
+    "collect(), never a real OpenClaw table name, never meant to resolve against a vendor shape."
+)
 _B909_IMMUTABLE_DEMO_DECOY = (
     "a deliberately generic, single-column table (`t`) used only by "
     "test_immutable_1_would_silently_hide_uncommitted_wal_rows to demonstrate SQLite's "
@@ -1324,6 +1330,9 @@ _REGISTRY: "dict[str, _Entry]" = {
     # CLAWSECCHECK test-suite-drift sweep (2026-09-24): never previously registered.
     "tests/test_b909_wal_sidecar_creation.py:143": _Entry(LEGACY_TABLE, _B909_IMMUTABLE_DEMO_DECOY),
 
+    # ---- t (B-1130 watch self-scan WAL decoy) ----
+    "tests/test_b1130_watch_selfscan.py:122": _Entry(LEGACY_TABLE, _B1130_WAL_WATCH_DECOY),
+
     # ---- update_runs (F-192, real vendor table, snapshot not yet re-baselined) ----
     # 2026-09-17: re-baselined the snapshot (was last regenerated 2026-09-12, commit
     # 28322d5, four days before this fixture landed 2026-09-16, commit b9898b0) --
@@ -1389,7 +1398,8 @@ _REGISTRY: "dict[str, _Entry]" = {
 # 83, was 82: the one test_c680c_elided_disclosure site registered above (:168).
 # 91, was 83: B-1010/B-1013/B-1014 -- three openclaw_engine_anchor sites and five
 # cron_jobs(x) anchor-probe placeholders, registered above.
-assert len(_REGISTRY) == 91, f"registry has {len(_REGISTRY)} entries, expected 91"
+# 92, was 91: the one test_b1130_watch_selfscan site registered above (:122).
+assert len(_REGISTRY) == 92, f"registry has {len(_REGISTRY)} entries, expected 92"
 
 
 # ========================================================================================

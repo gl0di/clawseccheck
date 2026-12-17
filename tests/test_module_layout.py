@@ -44,6 +44,11 @@ _MAX_LINES = 1200
 # tracked debt, not a free pass — trim it as the I-022 modularization lands (the
 # companion staleness test fails if an exemption no longer applies).
 _EXEMPT = {
+    "watch.py": "~1,253 lines - sat at EXACTLY 1,200. CLAWSECCHECK-B-1130 added the own-scan "
+                "SQLite sidecar filter (_is_own_scan_noise, ~55 lines incl. the measured "
+                "rationale) that stops --watch rescanning on the -wal/-shm events its own "
+                "read-only scan causes. Tracked debt: the helper is a leaf and can move to its "
+                "own module when the watcher is next split.",
     # CLAWSECCHECK-B-887 (2026-09-23): 1,102 -> 1,263 lines (net +161). Closes the
     # case-fold gap that let three prior rounds each break the invariant that a
     # re.I-compiled pattern's confusable fold must commute with case: capital
