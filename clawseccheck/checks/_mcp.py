@@ -2309,14 +2309,17 @@ _VET_MCP_BOOL_FLAGS = frozenset({
 _VET_MCP_SUBCMD_RUN = frozenset({"exec", "x", "dlx"})
 _VET_MCP_SUBCMD_INSTALL = frozenset({
     "install", "i", "add", "ci", "install-test", "it", "isntall"})
+# Subcommands that may resolve/fetch a registry package: every positional is a package.
+_VET_MCP_SUBCMD_FETCH = frozenset({
+    "update", "up", "link", "rebuild", "outdated", "view", "v", "info", "show", "pack",
+    "cache", "dedupe", "prune", "audit",
+})
 _VET_MCP_SUBCMD_CREATE = frozenset({"create", "init", "innit"})
 # Subcommands known to run no downloaded package; anything else is judged (fail closed).
 _VET_MCP_SUBCMD_NOEXEC = frozenset({
-    "run", "run-script", "start", "test", "t", "stop", "restart", "build", "rebuild",
-    "ls", "list", "ll", "la", "view", "v", "info", "show", "outdated", "audit", "prune",
-    "dedupe", "pack", "publish", "version", "whoami", "login", "logout", "config", "set",
-    "get", "cache", "doctor", "help", "link", "unlink", "uninstall", "remove", "rm", "un",
-    "update", "up",
+    "run", "run-script", "start", "test", "t", "stop", "restart", "build", "ls", "list",
+    "ll", "la", "version", "whoami", "login", "logout", "config", "set", "get", "doctor",
+    "help",
 })
 
 
@@ -2372,8 +2375,6 @@ def _vet_mcp_scan_runner(args, *, install=False, runner="npx"):
                 nxt = args[i + 1] if i + 1 < n else ""
                 if nxt and not nxt.startswith("-") and not install:
                     specs.append(nxt)
-                    if not _VET_MCP_UNPINNED_PKG_RE.search(nxt):
-                        break  # a version-pinned candidate is the spec itself
                     i += 1
             elif kind in ("pkg", "from", "extra"):
                 if i + 1 < n:
@@ -2400,23 +2401,30 @@ def _vet_mcp_package_specs(cmd_base, args_strs):
     args = [str(a) for a in args_strs]
     if cmd_base in ("npm", "pnpm"):
         i = 0
+        unknown_flag = False
         while i < len(args):
             a = args[i]
             if a.startswith("-") and a != "--":
-                if "=" not in a and a in _VET_MCP_VALUE_FLAGS:
-                    i += 1
+                if "=" not in a:
+                    if a in _VET_MCP_VALUE_FLAGS:
+                        i += 1
+                    elif a not in _VET_MCP_BOOL_FLAGS:
+                        unknown_flag = True
                 i += 1
                 continue
             break
         if i >= len(args):
             return []
         sub, rest = args[i], args[i + 1:]
-        if sub in _VET_MCP_SUBCMD_NOEXEC:
+        if sub in _VET_MCP_SUBCMD_NOEXEC and not unknown_flag:
             return []
         if sub in _VET_MCP_SUBCMD_RUN or sub in _VET_MCP_SUBCMD_CREATE:
             return _vet_mcp_scan_runner(rest, runner=cmd_base)
-        if sub in _VET_MCP_SUBCMD_INSTALL:
+        if sub in _VET_MCP_SUBCMD_INSTALL or sub in _VET_MCP_SUBCMD_FETCH:
             return _vet_mcp_scan_runner(rest, install=True, runner=cmd_base)
+        if sub in _VET_MCP_SUBCMD_NOEXEC:
+            # an unknown flag before the subcommand may have swallowed the real one
+            return [a for a in args if not a.startswith("-")]
         # unrecognised subcommand: judge every positional (fail closed)
         return [a for a in args if not a.startswith("-")]
     return _vet_mcp_scan_runner(args, runner=cmd_base)

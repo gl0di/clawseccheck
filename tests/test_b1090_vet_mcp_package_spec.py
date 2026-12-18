@@ -107,3 +107,21 @@ def test_uvx_w_is_extra_package_flag():
 def test_npm_run_build_quiet():
     assert not _unpinned("npm", ["run", "build"])
     assert _vet_mcp_package_specs("npm", ["run", "build"]) == []
+
+
+# ---- round 3: never drop a package ----
+def test_unknown_flag_pinned_candidate_does_not_stop_scan():
+    assert _vet_mcp_package_specs("npx", ["--new-flag", "pkg@1", "other"]) == ["pkg@1", "other"]
+    assert _unpinned("npx", ["--new-flag", "pkg@1", "other"])
+
+
+@pytest.mark.parametrize("sub", ["update", "up", "link", "rebuild", "outdated", "view", "pack"])
+def test_fetching_npm_subcommands_judge_package(sub):
+    r = _unpinned("npm", [sub, "pkg"])
+    assert len(r) == 1 and "'npm pkg'" in r[0]
+
+
+def test_unknown_flag_before_npm_subcommand_judges_positionals():
+    assert _vet_mcp_package_specs("npm", ["--new-flag", "run", "build"]) == ["run", "build"]
+    assert _vet_mcp_package_specs("npm", ["run", "build"]) == []
+    assert not _unpinned("npm", ["run", "build"])
