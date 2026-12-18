@@ -1,0 +1,108 @@
+"""B-1104: an index>=1 write to a non-empty literal-headed argv list never reaches argv[0], so it
+must not read as TT5_CMD_INJECTION (it reads as argument injection, like `.append`). Index 0,
+negative / computed / bool / slice / del, `.pop` etc., an empty or starred literal and a shell head
+stay command injection. Offline, stdlib only."""
+from __future__ import annotations
+
+import pytest
+
+from clawseccheck import skillast
+
+ARG = ["TT5_ARG_INJECTION:info"]
+CMD = ["TT5_CMD_INJECTION:crit"]
+_HEAD = "import sys, subprocess\nq = sys.argv[1]\n"
+
+
+def _fn(body: str, lit: str = "['git', 'log', str(p)]", sink: str = "subprocess.run(c)") -> str:
+    """`body` runs inside a function whose argv list `c` holds a tainted element."""
+    ind = "".join("    " + ln + "\n" for ln in body.splitlines())
+    return _HEAD + f"def f(p, i=0):\n    c = {lit}\n{ind}    {sink}\nf(q)\n"
+
+
+def _tt5(src: str) -> list:
+    return sorted(f.rule + ":" + f.severity for f in skillast.analyze_python(src)
+                  if f.rule.startswith("TT5"))
+
+
+_MIN = (
+    "import subprocess\nimport sys\n\n"
+    "def shot(path, full=False):\n"
+    "    cmd = ['agent-tool', 'screenshot', str(path)]\n"
+    "    if full:\n        cmd.insert(2, '--full')\n"
+    "    return subprocess.run(cmd, capture_output=True, text=True)\n\n"
+    "shot(sys.argv[1], full=len(sys.argv) > 2)\n"
+)
+
+
+def test_the_real_bilibili_shape_is_not_command_injection():
+    assert "TT5_CMD_INJECTION:crit" not in _tt5(_MIN)
+    assert _tt5(_MIN.replace("cmd.insert(2, '--full')", "cmd.append('--full')")) == \
+        _tt5(_MIN)
+
+
+@pytest.mark.parametrize("mut", [
+    "c.insert(1, q)", "c.insert(2, '--x')", "c[1] = q", "c[2] = '--verbose'", "c.insert(1, 'a')",
+])
+def test_index_ge_1_write_on_a_literal_keeps_the_binding(mut):
+    assert _tt5(_fn(mut)) == ARG
+    assert _tt5(_fn(mut, sink="subprocess.run(c, check=True)")) == ARG
+    assert _tt5(_fn(mut, sink="subprocess.Popen(c)")) == ARG
+
+
+def test_wrapper_form_run_cmd_is_also_clean():
+    src = (_HEAD + "def run(cmd):\n    return subprocess.run(cmd)\n"
+           "def f(p):\n    c = ['git', 'log', str(p)]\n    c.insert(1, '-x')\n    run(c)\nf(q)\n")
+    assert "TT5_CMD_INJECTION:crit" not in _tt5(src)
+
+
+@pytest.mark.parametrize("mut", [
+    "c.insert(0, q)", "c[0] = q", "c[-1] = q", "c.insert(i, q)", "c.insert(-1, q)",
+    "c.insert(True, q)", "c.insert(1.0, q)", "c.insert(1 - 1, q)", "c.insert(len(q) - len(q), q)",
+    "c[i] = q", "c[True] = q", "c[1:] = [q]", "c[:1] = [q]", "del c[1]", "del c[0]",
+    "c.pop(0)", "c.remove('git')", "c.clear()", "c.reverse()", "c.sort()", "c.insert(q)",
+])
+def test_everything_that_can_touch_index_0_stays_command_injection(mut):
+    assert _tt5(_fn(mut)) == CMD
+
+
+@pytest.mark.parametrize("lit, mut", [
+    # a tainted tail (`str(p)`) makes each of these crit on dev too; the index-aware rule must
+    # not clear them: empty / non-str-head / starred literals, shell, wrapper, interpreter heads.
+    ("[str(p)]", "c.insert(1, '-x')"),
+    ("[*sys.argv[1:], str(p)]", "c.insert(1, '-x')"),
+    ("[*sys.argv[1:], str(p)]", "c[1] = '-x'"),
+    ("['sh', '-c', str(p)]", "c.insert(1, '-x')"),
+    ("['sh', '-c', str(p)]", "c[1] = '-x'"),
+    ("['env', str(p)]", "c.insert(1, '-x')"),
+    ("['python3', 'a.py', str(p)]", "c.insert(1, '-c')"),
+])
+def test_empty_starred_shell_or_interpreter_head_stays_command_injection(lit, mut):
+    assert _tt5(_fn(mut, lit=lit)) == CMD
+
+
+def test_untainted_empty_or_shell_literal_insert_matches_dev_no_tt5():
+    # dev reports no TT5 finding for these (nothing tainted reaches the list); pinned unchanged.
+    assert _tt5(_fn("c.insert(1, str(p))", lit="[]")) == []
+    assert _tt5(_fn("c.insert(2, str(p))", lit="['sh', '-c', 'echo']")) == []
+
+
+def test_conditionally_rebound_shell_head_with_index_write_stays_command_injection():
+    body = "if p:\n    c = ['sh', '-c', str(p)]\nc.insert(1, str(p))"
+    assert _tt5(_fn(body, lit="['git', 'log']")) == CMD
+
+
+def test_unparseable_file_is_still_reported_unanalysable():
+    out = skillast.analyze_python("c = ['git'\nc.insert(1, q)\n")
+    assert [f.rule for f in out] == ["AST_UNANALYZABLE"]
+
+
+@pytest.mark.parametrize("lit, mut", [
+    ("['sh', '-c', str(p)]", "c.insert(1, '-x')"),
+    ("['git', 'log', str(p)]", "c.insert(0, '-x')"),
+    ("['git', 'log', str(p)]", "c.insert(i, '-x')"),
+    ("['python3', 'a.py', str(p)]", "c.insert(1, '-c')"),
+])
+def test_wrapper_form_bad_twins_stay_command_injection(lit, mut):
+    src = (_HEAD + "def run(cmd):\n    return subprocess.run(cmd)\n"
+           f"def f(p, i=0):\n    c = {lit}\n    {mut}\n    run(c)\nf(q)\n")
+    assert _tt5(src) == CMD
