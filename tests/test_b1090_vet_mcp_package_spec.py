@@ -1,0 +1,72 @@
+"""CLAWSECCHECK-B-1090 - only the package spec of a runner command is judged for pinning."""
+from __future__ import annotations
+
+import pytest
+
+from clawseccheck.checks import _vet_mcp_package_specs, _vet_mcp_server
+
+
+def _unpinned(cmd, args):
+    _d, sus = _vet_mcp_server("s", {"command": cmd, "args": args})
+    return [r for r in sus if "is unpinned" in r]
+
+
+@pytest.mark.parametrize("cmd,args", [
+    ("npx", ["-y", "some-mcp@1.2.3", "--port", "8080"]),
+    ("npx", ["-y", "@scope/pkg@1.0.0", "--root", "/data"]),
+    ("npx", ["-y", "pkg@1.0.0", "serve"]),
+    ("npx", ["-y", "@modelcontextprotocol/server-filesystem@1.0.0", "/"]),
+    ("uvx", ["pkg@1.0", "serve"]),
+    ("npm", ["run", "build"]),
+    ("npm", ["test"]),
+    ("npm", ["start"]),
+    ("pnpm", ["dlx", "pkg@1.0.0", "--flag"]),
+    ("npm", ["exec", "pkg@1.0.0", "--", "arg"]),
+])
+def test_pinned_or_non_package_is_quiet(cmd, args):
+    assert not _unpinned(cmd, args)
+
+
+def test_message_names_package_not_server_arg():
+    r = _unpinned("npx", ["-y", "@scope/pkg", "--root", "/data"])
+    assert len(r) == 1 and "'npx @scope/pkg'" in r[0] and "/data" not in r[0]
+
+
+@pytest.mark.parametrize("cmd,args,named", [
+    ("npx", ["some-mcp"], "some-mcp"),
+    ("npx", ["-y", "@scope/pkg"], "@scope/pkg"),
+    ("npx", ["-y", "pkg@latest", "--port", "80"], "pkg@latest"),
+    ("npx", ["-p", "pkg", "other-bin"], "pkg"),
+    ("npx", ["--package=pkg", "other-bin"], "pkg"),
+    ("uvx", ["--from", "pkg", "cmd"], "pkg"),
+    ("uvx", ["some-mcp", "serve"], "some-mcp"),
+    ("pnpm", ["dlx", "pkg"], "pkg"),
+    ("bunx", ["pkg"], "pkg"),
+    ("npm", ["exec", "--", "pkg", "x"], "pkg"),
+    ("npm", ["install", "pkg"], "pkg"),
+    ("pnpm", ["add", "pkg"], "pkg"),
+])
+def test_unpinned_package_stays_flagged(cmd, args, named):
+    r = _unpinned(cmd, args)
+    assert len(r) == 1 and f"'{cmd} {named}'" in r[0], r
+
+
+def test_unparseable_args_yield_nothing():
+    assert _vet_mcp_package_specs("npx", []) == []
+    assert _vet_mcp_package_specs("npx", ["-y", "--yes"]) == []
+    assert _vet_mcp_package_specs("npm", []) == []
+    assert _vet_mcp_package_specs("npx", ["-c", "echo hi"]) == []
+
+
+def test_npx_value_flag_not_a_package():
+    assert _vet_mcp_package_specs("npx", ["--registry", "http://r", "pkg@1"]) == ["pkg@1"]
+
+
+def test_uvx_with_extra_package_is_still_judged_and_the_tool_too():
+    # `--with X` installs an extra package: it must stay judged, and the tool positional
+    # after it is still the package to run (regression found when checking against dev).
+    _d, s = _vet_mcp_server("s", {"command": "uvx", "args": ["--with", "extra", "tool"]})
+    msgs = [r for r in s if "unpinned" in r]
+    assert any("'uvx extra'" in r for r in msgs), msgs
+    _d, s = _vet_mcp_server("s", {"command": "uvx", "args": ["--with", "extra@1.0", "tool@2.0"]})
+    assert not [r for r in s if "unpinned" in r], s

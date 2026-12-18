@@ -2287,6 +2287,96 @@ _VET_MCP_UNPINNED_PKG_RE = re.compile(
     re.I,
 )
 
+# B-1090: which args of a package-runner command are package specs. Flags that take a
+# separate value (the value is NOT a package, except -p/--package and uvx --from).
+_VET_MCP_VALUE_FLAGS = frozenset({
+    "-c", "--call", "--registry", "--cache", "--node-arg", "--userconfig", "--prefix",
+    "--shell", "-w", "--workspace", "--workspaces", "-C", "--dir", "--python",
+    "--index", "--index-url", "--default-index", "--extra-index-url", "--env-file",
+    "--directory", "--project", "--config-file", "--constraints", "--overrides",
+})
+_VET_MCP_PKG_FLAGS = frozenset({"-p", "--package"})
+# uvx --with X: X is an extra package to install (judged), but the positional is still the tool.
+_VET_MCP_EXTRA_PKG_FLAGS = frozenset({"--with"})
+_VET_MCP_SUBCMD_RUN = frozenset({"exec", "x", "dlx"})
+_VET_MCP_SUBCMD_INSTALL = frozenset({"install", "i", "add"})
+
+
+def _vet_mcp_scan_runner(args, *, install=False):
+    """Scan runner args; return package specs (flags and server args are skipped)."""
+    specs = []
+    named = False
+    from_given = False
+    i = 0
+    n = len(args)
+    while i < n:
+        a = args[i]
+        if a == "--":
+            if install:
+                i += 1
+                continue
+            # end of runner flags: the next token is the spec (unless --from named it)
+            if not from_given and i + 1 < n:
+                specs.append(args[i + 1])
+            break
+        if a.startswith("-") and a != "-":
+            if "=" in a:
+                flag, _, val = a.partition("=")
+                if flag in _VET_MCP_PKG_FLAGS or flag == "--from":
+                    specs.append(val)
+                    named = True
+                    from_given = from_given or flag == "--from"
+                elif flag in _VET_MCP_EXTRA_PKG_FLAGS:
+                    specs.append(val)
+            elif a in _VET_MCP_PKG_FLAGS or a == "--from":
+                if i + 1 < n:
+                    specs.append(args[i + 1])
+                    named = True
+                    from_given = from_given or a == "--from"
+                i += 1
+            elif a in _VET_MCP_EXTRA_PKG_FLAGS:
+                if i + 1 < n:
+                    specs.append(args[i + 1])
+                i += 1
+            elif a in _VET_MCP_VALUE_FLAGS:
+                i += 1
+            i += 1
+            continue
+        if install:
+            specs.append(a)
+            i += 1
+            continue
+        if not named:
+            specs.append(a)
+        # else: -p/--from already named the package; this positional is the binary
+        break
+    return specs
+
+
+def _vet_mcp_package_specs(cmd_base, args_strs):
+    """Return only the package spec(s) a runner command would fetch (B-1090)."""
+    args = [str(a) for a in args_strs]
+    if cmd_base in ("npm", "pnpm"):
+        i = 0
+        while i < len(args):
+            a = args[i]
+            if a.startswith("-") and a != "--":
+                if "=" not in a and a in _VET_MCP_VALUE_FLAGS:
+                    i += 1
+                i += 1
+                continue
+            break
+        if i >= len(args):
+            return []
+        sub, rest = args[i], args[i + 1:]
+        if sub in _VET_MCP_SUBCMD_RUN:
+            return _vet_mcp_scan_runner(rest)
+        if sub in _VET_MCP_SUBCMD_INSTALL:
+            return _vet_mcp_scan_runner(rest, install=True)
+        return []
+    return _vet_mcp_scan_runner(args)
+
+
 
 # Broad oauth scopes that signal wide permissions.
 #
@@ -3230,7 +3320,7 @@ def _vet_mcp_server(name: str, spec: dict) -> tuple[list[str], list[str]]:
     # ---- Install vector: package runner with unpinned spec ----
     if cmd_base in _VET_MCP_RUNNER_CMDS:
         # Look at non-flag args for a package spec that has no pinned version.
-        pkg_args = [a for a in args_strs if not a.startswith("-")]
+        pkg_args = _vet_mcp_package_specs(cmd_base, args_strs)
         for arg in pkg_args:
             if _VET_MCP_UNPINNED_PKG_RE.search(arg):
                 suspicious.append(
