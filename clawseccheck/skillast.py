@@ -21575,6 +21575,7 @@ _SH_CURL_BODY_FLAGS = frozenset({
     "--data", "--data-ascii", "--data-binary", "--data-raw", "--data-urlencode",
     "--form", "--form-string", "--json",
 })
+_SH_VAR_TOKEN_RE = re.compile(r"\$\{?([A-Za-z_]\w*)")
 _SH_ALIAS_ASSIGN_RE = re.compile(r"\s*(?:(?:export|local|readonly|declare)\s+)?([A-Za-z_]\w*)=")
 
 
@@ -21759,10 +21760,10 @@ def _sh_cred_env_in_body_lines(masked: str) -> set:
     joined = _sh_loop_join_continuations(masked)
     nls, pos, alias = _sh_newline_offsets(masked), 0, set()
     lines = joined.split("\n")
-    ar: list = [None, 0, -1]  # alias alternation regex; heredoc body end line + its start line
+    ar: list = [0, -1]  # heredoc body end line + its start line
 
     def hot(s):  # B-1102: credential var, or a one-hop alias of one
-        return bool(_SH_CRED_ENV_RE.search(s)) or bool(ar[0] and ar[0].search(s))
+        return bool(_SH_CRED_ENV_RE.search(s)) or any(t in alias for t in _SH_VAR_TOKEN_RE.findall(s))
 
     def exp(w):
         return _sh_word_expands_cred_env(w) or any(
@@ -21785,14 +21786,14 @@ def _sh_cred_env_in_body_lines(masked: str) -> set:
             if op in ("<<", "<<-") and tgt == tgt.strip("'\""):
                 # each body line is scanned by at most one heredoc (linear): a `<<` inside
                 # an earlier body is body text; an unterminated heredoc ends at EOF
-                if li < ar[1] and li != ar[2]:
+                if li < ar[0] and li != ar[1]:
                     continue
-                j = ar[1] if li == ar[2] else li + 1
+                j = ar[0] if li == ar[1] else li + 1
                 found = False
                 while j < len(lines) and lines[j].strip() != tgt:
                     found = found or hot(lines[j])
                     j += 1
-                ar[1], ar[2] = j + 1, li
+                ar[0], ar[1] = j + 1, li
                 if found:
                     return True
         return False
@@ -21802,14 +21803,10 @@ def _sh_cred_env_in_body_lines(masked: str) -> set:
         m = _SH_ALIAS_ASSIGN_RE.match(raw)
         if m and "curl" not in raw:
             rest = raw[m.end():]
-            before = len(alias), m.group(1) in alias
             if hot(rest) and rest.lstrip('"')[:1] != "'" and "$(" not in rest and "`" not in rest:
-                if len(alias) < 64:  # cap: beyond it new aliases are ignored (stay silent)
-                    alias.add(m.group(1))
+                alias.add(m.group(1))
             else:
                 alias.discard(m.group(1))
-            if before != (len(alias), m.group(1) in alias):
-                ar[0] = re.compile(r"\$\{?(?:%s)\b" % "|".join(map(re.escape, alias))) if alias else None
         if "curl" not in raw or not (hot(raw) or "<<" in raw):
             continue
         parsed = _sh_lenient_commands(raw)
