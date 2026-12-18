@@ -4294,10 +4294,12 @@ def _b1104_names(nodes, names) -> bool:  # B-1104: mentions one of `names`, or h
 
 
 def _b1104_aliases(scope, name) -> set:  # B-1104: `name` + names bound (fixpoint) from it
-    out = {name}
+    out, defs = {name}, (ast.FunctionDef, ast.AsyncFunctionDef)
     while new := {x.id for n in ast.walk(scope) if _b1104_names(
-            [getattr(n, "value", None) or getattr(n, "iter", None) or getattr(n, "context_expr", None)], out)
-            for t in (getattr(n, "targets", None) or [getattr(n, "target", None) or getattr(n, "optional_vars", None)])
+            [getattr(n, "value", None) or getattr(n, "iter", None) or getattr(n, "context_expr", None)
+             or (n if isinstance(n, defs) and n is not scope else None)], out)
+            for t in (getattr(n, "targets", None) or [getattr(n, "target", None) or getattr(n, "optional_vars", None)
+                                                      or (ast.Name(id=n.name) if isinstance(n, defs) else None)])
             if t is not None for x in ast.walk(t) if isinstance(x, ast.Name)} - out:
         out |= new
     return out
@@ -4313,7 +4315,11 @@ def _b1104_index_mutation(n: ast.AST, scope=None) -> "str | None":
     if not (isinstance(idx, ast.Constant) and type(idx.value) is int and idx.value >= 1
             and isinstance(base, ast.Name) and scope is not None):
         return None
-    return None if _b1104_names(getattr(n, "args", ()), _b1104_aliases(scope, base.id)) else base.id
+    al = _b1104_aliases(scope, base.id)
+    if any(isinstance(d, _NESTED_SCOPE_NODES) and d is not scope  # a closure may rewrite it
+           and any(getattr(y, "id", 0) in al for y in ast.walk(d)) for d in ast.walk(scope)):
+        return None
+    return None if _b1104_names(getattr(n, "args", ()), al) else base.id
 
 
 def _b1104_fixed_head(lit: "ast.AST | None", scope=None, name=None) -> bool:
@@ -6022,7 +6028,7 @@ def _b863_process_one(stmt, names, tree, shapes_of):
                     for sh in receiver_shapes:
                         sh.add_content(call.args[1])
                     return shapes_of
-                if _b1104_index_mutation(call, tree) == f.value.id and all(  # B-1104
+                if _b1104_index_mutation(call, _b1041_binding_scope(call, tree)) == f.value.id and all(  # B-1104
                         sh.fresh and _b1104_fixed_head(ast.List(elts=[sh.a0], ctx=ast.Load()))
                         for sh in receiver_shapes):
                     for sh in receiver_shapes:

@@ -137,3 +137,17 @@ def test_alias_of_the_list_in_the_written_value_stays_command_injection(body):
 ])
 def test_unrelated_names_in_the_written_value_stay_carved_out(body):
     assert "TT5_CMD_INJECTION:crit" not in _tt5("import sys, subprocess\n" + _H + body + "subprocess.run(cmd)\n")
+
+
+_CL = ("import sys, subprocess\ndef f(p):\n    cmd = ['git', sys.argv[1], 'z']\n"
+       "    def h():\n        {body}\n        return 'x'\n    {mut}\n    subprocess.run(cmd)\nf(1)\n")
+
+
+@pytest.mark.parametrize("mut", ["cmd.insert(1, h())", "cmd[2] = h()"])
+def test_nested_closure_that_rewrites_the_list_stays_command_injection(mut):
+    assert _tt5(_CL.format(body="cmd[0] = 'evil'", mut=mut)) == CMD
+
+
+def test_nested_def_that_does_not_mention_the_list_stays_carved_out():
+    out = _tt5(_CL.format(body="pass", mut="cmd.insert(1, str(p))"))
+    assert "TT5_CMD_INJECTION:crit" not in out
