@@ -62,7 +62,9 @@ def _skill_sig(ctx) -> dict:
         skill_dir = (getattr(ctx, "installed_skill_dirs", None) or {}).get(name)
         if skill_dir is not None:
             try:
-                sig = skill_tree_signature(skill_dir)
+                # B-1116: an unlistable subdirectory makes the tree incomplete (the helper
+                # sets complete=False when it is handed a list to record them in).
+                sig = skill_tree_signature(skill_dir, unreadable_dirs=[])
             except OSError:
                 sig = None
             if sig is not None:
