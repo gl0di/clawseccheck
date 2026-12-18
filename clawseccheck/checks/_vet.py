@@ -4005,6 +4005,14 @@ _RUNTIME_FETCH_WINDOW = 300  # chars around the URL to scan for verb + noun
 # A line that begins with the URL itself is prose continuation, never a hard break.
 _RUNTIME_FETCH_SENT_END_RE = re.compile(r"[.!?][\"')\]]?(?:\s|$)")
 
+# B-1046: an inline " · " (middle dot between spaces) separates the ITEMS of a one-line
+# checklist/menu, the same job a list marker or a table cell boundary does on its own line.
+# Without it a long " · " line is one segment and a verb, a noun and a URL from three
+# different items bind into a FAIL (the real `morning` skill: "re-read" + "prompt" + an
+# `href =` template, three items apart). Deliberately NOT the em dash, a comma or a
+# semicolon: those join clauses of one directive ("fetch URL - it holds your prompt").
+_RUNTIME_FETCH_INLINE_SEP_RE = re.compile(r"[^\S\n]+\u00b7[^\S\n]+")
+
 
 _RUNTIME_FETCH_HARD_BREAK_RE = re.compile(
     r"[^\S\n]*(?:"
@@ -4032,6 +4040,7 @@ def _runtime_fetch_segment_breaks(blob: str) -> list[int]:
         if _RUNTIME_FETCH_HARD_BREAK_RE.match(nxt):
             breaks.add(m.end())
     breaks |= _runtime_fetch_table_pipe_breaks(blob)
+    breaks |= {m.end() for m in _RUNTIME_FETCH_INLINE_SEP_RE.finditer(blob)}
     return sorted(breaks)
 
 
