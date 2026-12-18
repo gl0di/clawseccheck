@@ -18885,6 +18885,13 @@ def _sh_line_incluster_exemption(
                 or re.search(r"\btail\b[^|)`]*\s-(?:\w*[fF]|-[fr])", p.text)  # tail -f/--follow hangs
             ):
                 return False
+        # A substitution nested in a parameter expansion (`${x:-$(...)}`) is no cmdsub Part:
+        # after removing the accepted ones, any leftover `$(` / backtick / `<(` / `>(` refuses.
+        rest, pos = "", t.value_start
+        for p in sorted((p for p in t.value_word.parts if p.kind == "cmdsub"), key=lambda p: p.start):
+            rest, pos = rest + raw[pos : p.start], p.end
+        if re.search(r"\$\(|`|[<>]\(", rest + raw[pos : t.value_end]):
+            return False
 
     for cmd in commands:
         if cmd is curl_cmd:
