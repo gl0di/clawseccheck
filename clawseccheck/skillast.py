@@ -4293,14 +4293,22 @@ def _b1104_names(nodes, names) -> bool:  # B-1104: mentions one of `names`, or h
                for a in nodes if isinstance(a, ast.AST) for y in ast.walk(a))
 
 
+_B1104_CONTAINER_ADDS = frozenset({"append", "extend", "insert", "add", "update", "setdefault",
+                                   "appendleft", "extendleft"})
+
+
 def _b1104_aliases(scope, name) -> set:  # B-1104: `name` + names bound (fixpoint) from it
     out, defs = {name}, (ast.FunctionDef, ast.AsyncFunctionDef)
-    while new := {x.id for n in ast.walk(scope) if _b1104_names(
+    while new := ({x.id for n in ast.walk(scope) if _b1104_names(
             [getattr(n, "value", None) or getattr(n, "iter", None) or getattr(n, "context_expr", None)
              or (n if isinstance(n, defs) and n is not scope else None)], out)
             for t in (getattr(n, "targets", None) or [getattr(n, "target", None) or getattr(n, "optional_vars", None)
                                                       or (ast.Name(id=n.name) if isinstance(n, defs) else None)])
-            if t is not None for x in ast.walk(t) if isinstance(x, ast.Name)} - out:
+            if t is not None for x in ast.walk(t) if isinstance(x, ast.Name)} | {
+            x.id for n in ast.walk(scope) if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+            and n.func.attr in _B1104_CONTAINER_ADDS  # `box.append(cmd)`: the container now holds it
+            and _b1104_names([*n.args, *(k.value for k in n.keywords)], out)
+            for x in ast.walk(n.func.value) if isinstance(x, ast.Name)}) - out:
         out |= new
     return out
 
@@ -4319,6 +4327,8 @@ def _b1104_index_mutation(n: ast.AST, scope=None) -> "str | None":
     if any(isinstance(d, _NESTED_SCOPE_NODES) and d is not scope  # a closure may rewrite it
            and any(getattr(y, "id", 0) in al for y in ast.walk(d)) for d in ast.walk(scope)):
         return None
+    if any(isinstance(d, (ast.Global, ast.Nonlocal)) and al & set(d.names) for d in ast.walk(scope)):
+        return None  # a global/nonlocal declaration lets another scope rebind or mutate it
     return None if _b1104_names(getattr(n, "args", ()), al) else base.id
 
 

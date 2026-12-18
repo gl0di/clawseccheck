@@ -151,3 +151,28 @@ def test_nested_closure_that_rewrites_the_list_stays_command_injection(mut):
 def test_nested_def_that_does_not_mention_the_list_stays_carved_out():
     out = _tt5(_CL.format(body="pass", mut="cmd.insert(1, str(p))"))
     assert "TT5_CMD_INJECTION:crit" not in out
+
+
+_BX = "import sys, subprocess\ndef f(p):\n    cmd = ['git', sys.argv[1], 'z']\n{body}    subprocess.run(cmd)\nf(1)\n"
+
+
+def test_list_added_to_a_container_then_popped_stays_command_injection():
+    body = "    box = []\n    box.append(cmd)\n    cmd.insert(1, box[0].pop(0))\n"
+    assert _tt5(_BX.format(body=body)) == CMD
+
+
+def test_container_holding_an_unrelated_list_stays_carved_out():
+    body = "    other = ['x']\n    box = []\n    box.append(other)\n    cmd.insert(1, box[0])\n"
+    assert "TT5_CMD_INJECTION:crit" not in _tt5(_BX.format(body=body))
+    assert "TT5_CMD_INJECTION:crit" not in _tt5(_BX.format(body="    cmd.insert(1, str(p))\n"))
+
+
+def test_global_or_nonlocal_declaration_of_the_list_refuses_the_carve_out():
+    glob = ("import sys, subprocess\ncmd = ['git', sys.argv[1], 'z']\n"
+            "def h():\n    global cmd\n    cmd[0] = 'evil'\n    return 'x'\n"
+            "cmd.insert(1, h())\nsubprocess.run(cmd)\n")
+    nonl = ("import sys, subprocess\ndef f():\n    cmd = ['git', sys.argv[1], 'z']\n"
+            "    def h():\n        nonlocal cmd\n        cmd[0] = 'evil'\n        return 'x'\n"
+            "    cmd.insert(1, h())\n    subprocess.run(cmd)\nf()\n")
+    assert _tt5(glob) == CMD
+    assert _tt5(nonl) == CMD
