@@ -8102,17 +8102,13 @@ _MEMORY_SLOT_DEFAULT_OWNER = "memory-core"
 
 # B-421 (corrected post-review, see below): OpenClaw's own built-in plugin-id alias table
 # (config-state-CtMlHVRM.js:6-9, BUILT_IN_PLUGIN_ALIAS_FALLBACKS, 2026.9.x) -- normalizePluginId
-# folds an alias to its canonical id before any allow/deny/activation comparison. NOTE
-# what the 2026.9.x normalizer did NOT do (re-measured on openclaw@2026.10.2, 2026-10-12, by
-# executing it: config-state-wnnTmmuG.mjs:19-23 now LOWERCASES on a miss, so
-# normalizePluginId("Memory-Core") === "memory-core" -- this mirror below still keeps the
-# case, a known drift left unchanged here because changing it moves B342's verdicts):
-# it did not lowercase ids outside this table --
-# normalizePluginIdWithLookup (same file :17-23) looks the LOWERCASED id up in the alias
-# map, but on a miss falls back to the CASE-PRESERVED trimmed string, not the lowercased
-# one. So a bare case difference like "Memory-Core" vs "memory-core" is never folded
-# together by the real normalizer -- only these five specific keys (3 aliases + their 2
-# canonical targets) are.
+# folds an alias to its canonical id before any allow/deny/activation comparison.
+# B-1032: the 2026.9.x normalizer kept the case of an id outside this table, but
+# re-measured on openclaw@2026.10.2 (config-state-wnnTmmuG.mjs:19-23) it LOWERCASES on a
+# miss, so normalizePluginId("Memory-Core") === "memory-core" and the lookup itself is
+# case-insensitive. The mirror below now matches: trim + lowercase on a miss, so a bare
+# case difference IS folded together (allow ['Memory-Core'] + deny ['memory-core'] is one
+# id, deny wins).
 #
 # Post-B-421 adversarial-review correction: an independent pass ran the actual
 # BUILT_IN_PLUGIN_ALIAS_LOOKUP construction from the installed dist --
@@ -8138,14 +8134,12 @@ _PLUGIN_ID_ALIASES = {
 
 
 def _normalize_plugin_id(raw: str) -> str:
-    """B-421: replicate OpenClaw's ``normalizePluginId`` (config-state-CtMlHVRM.js:17-23 on
-    2026.9.x; config-state-wnnTmmuG.mjs:19-23 on 2026.10.2 lowercases a miss -- see the
-    comment above ``_PLUGIN_ID_ALIASES``) closely enough for allow/deny comparison -- trim, fold a KNOWN alias to its canonical
-    id (the lookup itself is case-insensitive), otherwise return the trimmed value AS-IS.
-    Deliberately NOT lowercased on a miss -- that matches the real fallback, not a
-    stronger case-insensitive comparison the real normalizer does not perform."""
-    trimmed = raw.strip()
-    return _PLUGIN_ID_ALIASES.get(trimmed.lower(), trimmed)
+    """B-421/B-1032: replicate OpenClaw's ``normalizePluginId`` (config-state-wnnTmmuG.mjs
+    :19-23 on 2026.10.2) closely enough for allow/deny comparison -- trim, lowercase, then
+    fold a KNOWN alias to its canonical id. The lookup is case-insensitive and a miss
+    returns the trimmed LOWERCASED id (so ``Memory-Core`` == ``memory-core``)."""
+    lowered = raw.strip().lower()
+    return _PLUGIN_ID_ALIASES.get(lowered, lowered)
 
 
 def _memory_default_owner_blocked(plugins: dict) -> bool:
@@ -8205,9 +8199,9 @@ def _plugin_activation_blocked(plugins: dict, plugin_id: str) -> "str | None":
     ``config-state-wnnTmmuG.mjs:19-23``'s ``normalizePluginId``, 2026.10.2) -- that is a different
     function for a different comparison (the B342 allow/deny CONTRADICTION check), and
     replicating its alias table here would be fabricating a codex/memory-core alias that
-    does not exist. A case-only variant of a NON-alias id (``Memory-Core`` vs
-    ``memory-core``) is exactly the shape this leg now folds, that one still does not
-    (see ``test_b342_allow_deny_case_difference_alone_is_not_a_collision``).
+    does not exist. Since B-1032 ``_normalize_plugin_id`` also lowercases a
+    non-alias id, so a case-only variant (``Memory-Core`` vs ``memory-core``) is folded by
+    both (see ``test_b342_allow_deny_case_difference_alone_is_not_a_collision``).
 
     Not modelled, and only reachable with a plugin that owns a slot: a plugin NAMED by
     ``plugins.slots.memory``/``contextEngine`` is activated before the allowlist leg is
@@ -8307,14 +8301,14 @@ def check_plugin_slots_and_deny(ctx: Context) -> Finding:
     ``.strip()``ped strings, missing OpenClaw's own alias table (e.g. ``google-gemini-cli``
     normalizes to ``google``, config-state-CtMlHVRM.js:6-9) -- so ``allow: ["google-gemini
     -cli"], deny: ["google"]`` silently missed a real contradiction. The comparison now
-    normalizes through that alias table first. It deliberately does NOT case-fold ids
-    outside the alias table -- the real ``normalizePluginId`` does not either (see
-    ``_normalize_plugin_id`` above); a bare case difference is not folded together.
+    normalizes through that alias table first. Since B-1032 it also lowercases ids
+    outside the alias table, as the real ``normalizePluginId`` does on 2026.10.2 (see
+    ``_normalize_plugin_id`` above); a bare case difference is folded together.
     (Post-B-421 correction: the alias table itself was initially shipped missing the
     dist's own ``"google"``/``"minimax"`` canonical self-entries, so ``allow: ["Google"],
     deny: ["google"]`` was wrongly left unfolded -- fixed in ``_PLUGIN_ID_ALIASES`` above;
-    a bare case difference on a NON-alias id such as ``memory-core`` is still, correctly,
-    never folded.)
+    B-1032 later folded a bare case difference on a NON-alias id such as ``memory-core``
+    too.)
 
     A ``plugins.slots`` value of the wrong TYPE (not an object) or a ``memory``/
     ``contextEngine`` value of the wrong type (not a string) is schema-invalid and is
@@ -8423,7 +8417,7 @@ def check_plugin_slots_and_deny(ctx: Context) -> Finding:
             else:
                 disclosed.append(
                     f"{allow_raw} (plugins.allow) and {deny_raw} (plugins.deny) "
-                    "resolve to the same plugin id after alias normalization "
+                    "resolve to the same plugin id after alias/case normalization "
                     "(deny wins)"
                 )
     if disclosed:
