@@ -106,3 +106,13 @@ def test_wrapper_form_bad_twins_stay_command_injection(lit, mut):
     src = (_HEAD + "def run(cmd):\n    return subprocess.run(cmd)\n"
            f"def f(p, i=0):\n    c = {lit}\n    {mut}\n    run(c)\nf(q)\n")
     assert _tt5(src) == CMD
+
+
+@pytest.mark.parametrize("body", [
+    # the list name nested inside the written value: the callee can replace argv[0] (== dev: crit)
+    "def mut(c):\n    c[0] = 'evil'\n    return 1\ncmd = ['git', sys.argv[1]]\ncmd.insert(1, mut(cmd))\nsubprocess.run(cmd)\n",
+    "def mut(c):\n    c[0] = 'evil'\n    return 1\ncmd = ['git', sys.argv[1], 'z']\ncmd[2] = mut(cmd)\nsubprocess.run(cmd)\n",
+    "cmd = ['git', sys.argv[1]]\ncmd.insert(1, (a := cmd))\na[0] = 'x'\nsubprocess.run(cmd)\n",
+])
+def test_list_name_nested_in_the_written_value_stays_command_injection(body):
+    assert _tt5("import sys, subprocess\n" + body) == CMD

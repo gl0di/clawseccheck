@@ -4288,6 +4288,11 @@ def _call_mutates_list_head(n: ast.Call) -> set:
 _WIN_EXEC_SUFFIXES = (".exe", ".com", ".bat", ".cmd")
 
 
+def _b1104_names(nodes, name) -> bool:  # B-1104: mentions `name` or has a walrus (may alias it)
+    return any(isinstance(y, ast.NamedExpr) or getattr(y, "id", 0) == name
+               for a in nodes for y in ast.walk(a))
+
+
 def _b1104_index_mutation(n: ast.AST) -> "str | None":
     """B-1104: list name of `name.insert(K, x)` / `name[K] = x`, K an int literal >= 1 (index 0 safe)."""
     call = isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "insert"
@@ -4296,11 +4301,17 @@ def _b1104_index_mutation(n: ast.AST) -> "str | None":
         pair = (n.value, n.slice)
     base, idx = pair or (None, None)
     ok = isinstance(idx, ast.Constant) and type(idx.value) is int and idx.value >= 1
-    return base.id if ok and isinstance(base, ast.Name) else None
+    if not (ok and isinstance(base, ast.Name)) or _b1104_names(getattr(n, "args", ()), base.id):
+        return None  # `c.insert(1, f(c))` / `:=` in the value: not provably index>=1 only
+    return base.id
 
 
-def _b1104_fixed_head(lit: "ast.AST | None") -> bool:
-    """B-1104: non-empty, Starred-free literal, string head that is no shell/wrapper/python."""
+def _b1104_fixed_head(lit: "ast.AST | None", scope=None, name=None) -> bool:
+    """B-1104: non-empty, Starred-free literal, string head no shell/wrapper/python; with `scope`/
+    `name`, also no `name... = <value naming it or a walrus>` assignment in the scope."""
+    if scope is not None and any(isinstance(n, ast.Assign) and _b1104_names(n.targets, name)
+                                  and _b1104_names([n.value], name) for n in ast.walk(scope)):
+        return False
     head = lit.elts[0] if isinstance(lit, (ast.List, ast.Tuple)) and lit.elts else None
     return (isinstance(head, ast.Constant) and isinstance(head.value, str)
             and not any(isinstance(e, ast.Starred) for e in lit.elts)
@@ -4608,7 +4619,7 @@ def _single_list_bindings_local(
     # once `bindings` is complete.
     trailing_mutated: set[str] = set()
     conditional: dict = {}  # B-1018: name -> its one conditionally-reached literal Assign
-    idx_cand: set[str] = set()  # B-1104: `.insert(K, x)` / `name[K] = x`, K >= 1 literal
+    idx_cand: set[str] = set()  # B-1104: index>=1 writes, judged below
     for n in _scope_own_nodes(scope):
         if isinstance(n, ast.Assign):
             for t in n.targets:
@@ -4625,7 +4636,6 @@ def _single_list_bindings_local(
                     else:
                         unsafe.add(t.id)  # bound to a non-literal -> unresolvable
                 elif isinstance(t, ast.Subscript) and isinstance(t.value, ast.Name):
-                    # cmd[0] = ... could replace the program; K >= 1 is judged later (B-1104)
                     (idx_cand if _b1104_index_mutation(t) else unsafe).add(t.value.id)
         elif isinstance(n, ast.Call):
             f = n.func
@@ -4655,7 +4665,7 @@ def _single_list_bindings_local(
         ):
             unsafe.add(n.target.value.id)  # B-1042: `cmd[0] += "x"`
     for name in idx_cand:  # B-1104: judged like `.append` on a fixed-head literal, else unsafe
-        (trailing_mutated if _b1104_fixed_head(bindings.get(name)) else unsafe).add(name)
+        (trailing_mutated if _b1104_fixed_head(bindings.get(name), scope, name) else unsafe).add(name)
     for name in sorted(trailing_mutated):
         # B-1042: `a = []` whose HEAD arrives through `.append`/`.extend`/`+=`
         empty = bindings.get(name)
@@ -4731,7 +4741,7 @@ def _b1018_other_unsafe(scope: ast.AST, name: str, assign: ast.Assign) -> bool:
         if isinstance(n, (ast.Global, ast.Nonlocal)) and name in n.names:
             return True
     for n in _scope_own_nodes(scope):
-        if _b1104_index_mutation(n) == name and _b1104_fixed_head(assign.value):
+        if _b1104_index_mutation(n) == name and _b1104_fixed_head(assign.value, scope, name):
             continue  # B-1104
         if isinstance(n, ast.Name) and n.id == name and isinstance(n.ctx, (ast.Store, ast.Del)):
             if n is own_target:
@@ -6002,9 +6012,9 @@ def _b863_process_one(stmt, names, tree, shapes_of):
                     for sh in receiver_shapes:
                         sh.add_content(call.args[1])
                     return shapes_of
-                heads = [ast.List(elts=[sh.a0], ctx=ast.Load()) for sh in receiver_shapes if sh.fresh]
-                if (_b1104_index_mutation(call) == f.value.id and len(heads) == len(receiver_shapes)
-                        and all(map(_b1104_fixed_head, heads))):  # B-1104: K >= 1 keeps argv[0]
+                if _b1104_index_mutation(call) == f.value.id and all(  # B-1104
+                        sh.fresh and _b1104_fixed_head(ast.List(elts=[sh.a0], ctx=ast.Load()))
+                        for sh in receiver_shapes):
                     for sh in receiver_shapes:
                         sh.add_content(call.args[1])
                     return shapes_of
@@ -6750,10 +6760,8 @@ def _b1041_uses_are_plain(scope: ast.AST, name: str, safe_ids: frozenset = froze
     head change behind the analysis, so the carve-out refuses. (`safe_ids`, B-1104: index>=1 writes.)"""
     parents = {c: n for n in ast.walk(scope) for c in ast.iter_child_nodes(n)}
     for n in ast.walk(scope):
-        if not (isinstance(n, ast.Name) and n.id == name):
-            continue
-        if {id(parents.get(n)), id(parents.get(parents.get(n)))} & safe_ids:
-            continue
+        if not (isinstance(n, ast.Name) and n.id == name) or id(n) in safe_ids:
+            continue  # (`safe_ids`: the receiver Name node of an index>=1 write, nothing else)
         if isinstance(n.ctx, (ast.Store, ast.Del)):
             par = parents.get(n)
             if isinstance(n.ctx, ast.Del) or not isinstance(par, (ast.Assign, ast.AugAssign)):
@@ -6803,13 +6811,11 @@ def _b1041_name_keeps_fixed_head(scope: ast.AST, name: str, tree: ast.AST) -> bo
         if any(x is not None and x.arg == name for x in params):
             return False
     lits = [n.value for n in _scope_own_nodes(scope) if isinstance(n, ast.Assign)
-            and isinstance(n.value, (ast.List, ast.Tuple))
-            and any(isinstance(t, ast.Name) and t.id == name for t in n.targets)]
-    safe_ids = frozenset(id(n) for n in ast.walk(scope) if lits and all(map(_b1104_fixed_head, lits))
-                         and _b1104_index_mutation(n) == name)
-    for n in ast.walk(scope):
-        if id(n) in safe_ids:
-            continue
+            and isinstance(n.value, (ast.List, ast.Tuple)) and _b1104_names(n.targets, name)]
+    safe = [n for n in ast.walk(scope) if _b1104_index_mutation(n) == name and lits
+            and all(_b1104_fixed_head(x, scope, name) for x in lits)]
+    recv_ids = frozenset(id(n.func.value if isinstance(n, ast.Call) else n.value) for n in safe)
+    for n in (m for m in ast.walk(scope) if m not in safe):
         if isinstance(n, (ast.Global, ast.Nonlocal)) and name in n.names:
             return False
         if isinstance(n, ast.Call):
@@ -6833,7 +6839,7 @@ def _b1041_name_keeps_fixed_head(scope: ast.AST, name: str, tree: ast.AST) -> bo
         for n in ast.walk(tree)
     ):
         return False  # a star-import can bind any name
-    if not _b1041_uses_are_plain(scope, name, safe_ids):
+    if not _b1041_uses_are_plain(scope, name, recv_ids):
         return False
     own = list(_scope_own_nodes(scope))
     ok_targets: set = set()
