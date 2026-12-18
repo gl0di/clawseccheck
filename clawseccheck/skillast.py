@@ -21573,8 +21573,9 @@ def _sh_newline_offsets(text: str) -> list[int]:
 # is the different, exfil-shaped case: a raw secret placed in POST data to a host.
 _SH_CURL_BODY_FLAGS = frozenset({
     "--data", "--data-ascii", "--data-binary", "--data-raw", "--data-urlencode",
-    "--form", "--form-string",
+    "--form", "--form-string", "--json",
 })
+_SH_ALIAS_ASSIGN_RE = re.compile(r"\s*(?:(?:export|local|readonly|declare)\s+)?([A-Za-z_]\w*)=")
 
 
 #: Programs whose single-quoted argument is THEIR OWN language, with no way to run a shell
@@ -21627,6 +21628,112 @@ def _sh_word_expands_cred_env(word, depth: int = 0) -> bool:
     return False
 
 
+_SH_REDIR_OP_RE = re.compile(r"&>>?|<<<|<<-?|>>|>\||<>|[<>]&?")
+_SH_WRAP_OPENERS = frozenset({
+    "do", "then", "else", "elif", "if", "while", "until", "!", "{", "time", "command",
+    "exec", "nohup",
+})
+#: wrapper -> its options that take a separate value (B-1100); timeout also takes a duration
+_SH_WRAP_ARG_OPTS = {
+    "sudo": frozenset({"-u", "-g", "-h", "-p", "-C", "-r", "-t", "-T", "-U", "-D"}),
+    "timeout": frozenset({"-s", "-k"}), "nice": frozenset({"-n"}),
+    "env": frozenset({"-u", "-C", "-S"}),
+}
+
+
+def _sh_lenient_commands(line: str):
+    """B-1100: lenient twin of ``shellwords.scan_line`` (which stays strict: None there
+    means no in-cluster exemption). Blanks, same length and quote-aware, every unquoted
+    redirect (operator, fd prefix and target word) and every unquoted ``(``/``)``/``$(``/
+    backtick (-> ``;``), then scans. Returns ``(commands, redirects)`` -- the per-command
+    word lists plus ``[(op, target_text)]`` (here-strings/heredoc delimiters included)
+    -- or None when unparseable (unbalanced quote/paren): callers stay SILENT, never fall
+    back to raw text. Shared with the B-1102 stdin/here-string/pipeline checks."""
+    out, reds, stack, i, n = list(line), [], [], 0, len(line)
+    while i < n:
+        c, top = line[i], (stack[-1] if stack else "")
+        if top == "'":
+            if c == "'":
+                stack.pop()
+        elif c == "\\":
+            i += 1
+        elif top == '"' and c == '"':
+            stack.pop()
+        elif c == "'" and top != '"':
+            stack.append("'")
+        elif c == '"':
+            stack.append('"')
+        elif c == "$" and line.startswith("$(", i):
+            blank = "T" not in stack and not any(s in '"(' for s in stack)
+            stack.append("T" if blank else "(")
+            if blank:
+                out[i] = out[i + 1] = ";"
+            i += 1
+        elif top == '"':
+            pass
+        elif c == "(":
+            blank = not stack or top == "T"
+            stack.append("T" if blank else "(")
+            if blank:
+                out[i] = ";"
+        elif c == ")":
+            if not stack or top not in "T(":
+                out[i] = ";"
+            else:
+                if top == "T":
+                    out[i] = ";"
+                stack.pop()
+        elif c == "`" and not stack:
+            out[i] = ";"
+        elif c in "<>&" and (not stack or top == "T") and line[i + 1:i + 2] != "(":
+            m = _SH_REDIR_OP_RE.match(line, i)
+            if m:
+                j = m.end()
+                while j < n and line[j] in " \t":
+                    j += 1
+                k, q = j, ""
+                while k < n and (q or line[k] not in " \t;|&()<>"):
+                    if q:
+                        q = "" if line[k] == q else q
+                    elif line[k] in "'\"":
+                        q = line[k]
+                    k += 1
+                if q:
+                    return None
+                s = i
+                while s > 0 and out[s - 1].isdigit():
+                    s -= 1
+                if s < i and s > 0 and out[s - 1] not in " \t;|&(":
+                    s = i
+                reds.append((m.group(0), line[j:k]))
+                out[s:k] = " " * (k - s)
+                i = k - 1
+        i += 1
+    if stack:
+        return None
+    cmds = _shellwords.scan_line("".join(out))
+    return None if cmds is None else (cmds, reds)
+
+
+def _sh_command_head(words) -> int:
+    """B-1100: index of the program word after openers/env assignments/wrappers (sudo -u X,
+    timeout 5, env, nice -n N ...), or -1. Basename-matching is the caller's job."""
+    idx = 0
+    while idx < len(words):
+        t = words[idx].text
+        if _SH_ENV_PREFIX_ASSIGN_RE.match(t) or t in _SH_WRAP_OPENERS:
+            idx += 1
+        elif t in _SH_WRAP_ARG_OPTS:
+            idx += 1
+            while idx < len(words) and words[idx].text.startswith("-"):
+                idx += 2 if words[idx].text in _SH_WRAP_ARG_OPTS[t] else 1
+            if t == "timeout":
+                idx += 1
+        else:
+            return idx
+    return -1
+
+
 def _sh_cred_env_in_body_lines(masked: str) -> set:
     """B-1065: physical line numbers where a credential-shaped env var
     (``$...SECRET``/``$...TOKEN``/... per ``_SH_CRED_ENV_RE``) is the value of a curl
@@ -21649,37 +21756,78 @@ def _sh_cred_env_in_body_lines(masked: str) -> set:
     wget's own ``--post-data``/``--body-data`` body channel is a known remaining gap.
     """
     hits: set = set()
-    for i, raw in enumerate(masked.splitlines(), 1):
-        if "curl" not in raw or not _SH_CRED_ENV_RE.search(raw):
+    joined = _sh_loop_join_continuations(masked)
+    nls, pos, alias = _sh_newline_offsets(masked), 0, set()
+    lines = joined.split("\n")
+
+    def hot(s):  # B-1102: credential var, or a one-hop alias of one
+        return bool(_SH_CRED_ENV_RE.search(s)) or any(
+            re.search(r"\$\{?%s\b" % a, s) for a in alias)
+
+    def exp(w):
+        return _sh_word_expands_cred_env(w) or any(
+            p.kind == "variable" and p.text.strip("${}") in alias for p in w.parts)
+
+    def stdin_fed(raw, cmds, reds, k, li):
+        """B-1102: whether curl's stdin carries a credential: a pipeline producer, a
+        `<<<` here-string or an unquoted heredoc body. Disclosed limit: `printenv NAME`
+        / `env | grep` producers are not counted (the name is not a `$VAR`)."""
+        while k > 0:
+            gap = raw[cmds[k - 1].words[-1].end:cmds[k].words[0].start]
+            if "|" not in gap or "||" in gap:
+                break
+            if any(exp(w) for w in cmds[k - 1].words):
+                return True
+            k -= 1
+        for op, tgt in reds:
+            if op == "<<<" and tgt[:1] != "'" and hot(tgt):
+                return True
+            if op in ("<<", "<<-") and tgt == tgt.strip("'\""):
+                for j in range(li + 1, len(lines)):
+                    if lines[j].strip() == tgt:
+                        break
+                    if hot(lines[j]):
+                        return True
+        return False
+
+    for li, raw in enumerate(lines):
+        i, pos = bisect.bisect_left(nls, pos) + 1, pos + len(raw) + 1
+        m = _SH_ALIAS_ASSIGN_RE.match(raw)
+        if m and "curl" not in raw:
+            rest = raw[m.end():]
+            if hot(rest) and rest.lstrip('"')[:1] != "'" and "$(" not in rest and "`" not in rest:
+                alias.add(m.group(1))
+            else:
+                alias.discard(m.group(1))
+        if "curl" not in raw or not (hot(raw) or "<<" in raw):
             continue
-        commands = _shellwords.scan_line(raw)
-        if commands is None:
+        parsed = _sh_lenient_commands(raw)
+        if parsed is None:
             continue
-        for cmd in commands:
+        for k, cmd in enumerate(parsed[0]):
             words = cmd.words
-            if not words:
+            idx = _sh_command_head(words)
+            if idx < 0 or not words[idx].is_fully_literal or (
+                words[idx].text.rsplit("/", 1)[-1] != "curl"
+            ):
                 continue
-            idx = 0
-            if idx < len(words) and words[idx].text == "do" and idx + 1 < len(words):
-                idx += 1
-            while idx < len(words) and _SH_ENV_PREFIX_ASSIGN_RE.match(words[idx].text):
-                idx += 1
-            if idx < len(words) and words[idx].text == "sudo" and idx + 1 < len(words):
-                idx += 1
-            if idx >= len(words) or words[idx].text != "curl":
-                continue
-            for t in _curlargv.parse_argv(words[idx + 1:]):
+            toks = _curlargv.parse_argv(words[idx + 1:])
+            for t in toks:
                 if (
                     t.long_name in _SH_CURL_BODY_FLAGS
                     and t.value_text
-                    and _SH_CRED_ENV_RE.search(t.value_text)
-                    and (
-                        t.value_word is None
-                        or _sh_word_expands_cred_env(t.value_word)
-                    )
+                    and hot(t.value_text)
+                    and (t.value_word is None or exp(t.value_word))
                 ):
                     hits.add(i)
                     break
+            else:
+                if any(
+                    (t.long_name in _SH_CURL_BODY_FLAGS or t.long_name == "--upload-file")
+                    and (t.value_text or "").strip("'\"") in ("@-", "@/dev/stdin", "-")
+                    for t in toks
+                ) and stdin_fed(raw, parsed[0], parsed[1], k, li):
+                    hits.add(i)
     return hits
 
 
