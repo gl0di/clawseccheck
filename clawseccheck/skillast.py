@@ -18540,6 +18540,26 @@ def _sh_word_is_incluster_token(word: str) -> bool:
 _SH_ENV_PREFIX_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 
 
+# B-1025: the ONLY command substitution allowed inside an exempt Authorization header value:
+# `cat W` / `< W` / `FILTER args < W` / `head|tail|cut args W`, then optionally `| FILTER args`
+# stages. FILTER is a CLOSED set of stdin-only transformers (cannot exec or open sockets); args are
+# flags/numbers/quoted literals free of `$ ` ; & | < > ( )` and newline. Known conservative limit
+# (accepted false FAILs, rare): `cat ${TOKEN_FILE:-<default>}`, `cat -A`.
+_SH_HDR_VAR = r"\$\{?\w+\}?"
+_SH_HDR_PATH = r"(?![\w./-]*\.\.)/(?:var/)?run/secrets/[\w./-]+"  # no /dev/tcp, /etc/shadow, `..`
+_SH_HDR_W = r"""(?:"(?:""" + _SH_HDR_VAR + "|" + _SH_HDR_PATH + """)"|'""" + _SH_HDR_PATH + "'|" + (
+    _SH_HDR_VAR + "|" + _SH_HDR_PATH + ")"
+)
+_SH_HDR_ARG = r"""(?:[\w.,:=+-]+|'[^'`$;&|<>()\n]*'|"[^"`$;&|<>()\n]*")"""
+_SH_HDR_FILT = r"(?:tr|base64|head|tail|cut|wc)(?:[ \t]+" + _SH_HDR_ARG + ")*"
+_SH_INCLUSTER_HDR_CMDSUB_RE = re.compile(
+    r"(?:\$\(|`)[ \t]*(?:cat[ \t]+" + _SH_HDR_W + r"|<[ \t]*" + _SH_HDR_W
+    + r"|" + _SH_HDR_FILT + r"[ \t]*<[ \t]*" + _SH_HDR_W
+    + r"|(?:head|tail|cut)(?:[ \t]+" + _SH_HDR_ARG + r")*[ \t]+" + _SH_HDR_W + r")"
+    r"(?:[ \t]*\|[ \t]*" + _SH_HDR_FILT + r")*[ \t]*(?:\)|`)"
+)
+
+
 def _sh_incluster_dest_word_is_safe(word_text: str, masked: str) -> bool:
     """True only when *word_text* (one curl argv word's raw text, exactly as
     `curlargv.parse_argv` handed it back -- quotes intact) matches
@@ -18847,6 +18867,24 @@ def _sh_line_incluster_exemption(
 
     if "HOP" in roles or "CONFIG" in roles or "UNKNOWN" in roles:
         return False
+
+    # B-1025: scan_line keeps a `$(...)`/backtick body opaque, so a second
+    # outbound command INSIDE an Authorization value escaped every check here.
+    # Allowlist: each substitution in such a header must be exactly `cat <word>`
+    # or `< <word>`; anything else (or an unparseable value) refuses.
+    for t in tokens:
+        if t.role != "AUTH_HEADER" or not _sh_auth_header_value_is_authorization(t.value_text):
+            continue
+        if t.value_word is None:
+            if "$(" in (t.value_text or "") or "`" in (t.value_text or ""):
+                return False
+            continue
+        for p in t.value_word.parts:
+            if p.kind == "cmdsub" and (
+                not _SH_INCLUSTER_HDR_CMDSUB_RE.fullmatch(p.text)
+                or re.search(r"\btail\b[^|)`]*\s-(?:\w*[fF]|-[fr])", p.text)  # tail -f/--follow hangs
+            ):
+                return False
 
     for cmd in commands:
         if cmd is curl_cmd:
