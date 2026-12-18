@@ -4288,29 +4288,39 @@ def _call_mutates_list_head(n: ast.Call) -> set:
 _WIN_EXEC_SUFFIXES = (".exe", ".com", ".bat", ".cmd")
 
 
-def _b1104_names(nodes, name) -> bool:  # B-1104: mentions `name` or has a walrus (may alias it)
-    return any(isinstance(y, ast.NamedExpr) or getattr(y, "id", 0) == name
-               for a in nodes for y in ast.walk(a))
+def _b1104_names(nodes, names) -> bool:  # B-1104: mentions one of `names`, or has a walrus/lambda
+    return any(isinstance(y, (ast.NamedExpr, ast.Lambda)) or getattr(y, "id", 0) in names
+               for a in nodes if isinstance(a, ast.AST) for y in ast.walk(a))
 
 
-def _b1104_index_mutation(n: ast.AST) -> "str | None":
-    """B-1104: list name of `name.insert(K, x)` / `name[K] = x`, K an int literal >= 1 (index 0 safe)."""
+def _b1104_aliases(scope, name) -> set:  # B-1104: `name` + names bound (fixpoint) from it
+    out = {name}
+    while new := {x.id for n in ast.walk(scope) if _b1104_names(
+            [getattr(n, "value", None) or getattr(n, "iter", None) or getattr(n, "context_expr", None)], out)
+            for t in (getattr(n, "targets", None) or [getattr(n, "target", None) or getattr(n, "optional_vars", None)])
+            if t is not None for x in ast.walk(t) if isinstance(x, ast.Name)} - out:
+        out |= new
+    return out
+
+
+def _b1104_index_mutation(n: ast.AST, scope=None) -> "str | None":
+    """B-1104: list name of `name.insert(K, x)` / `name[K] = x`, K an int literal >= 1; None when the
+    value names an alias of the list, a lambda or `:=` (it may reach index 0)."""
     call = isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "insert"
-    pair = (n.func.value, n.args[0]) if call and len(n.args) == 2 and not n.keywords else None
-    if isinstance(n, ast.Subscript) and isinstance(n.ctx, ast.Store):
-        pair = (n.value, n.slice)
-    base, idx = pair or (None, None)
-    ok = isinstance(idx, ast.Constant) and type(idx.value) is int and idx.value >= 1
-    if not (ok and isinstance(base, ast.Name)) or _b1104_names(getattr(n, "args", ()), base.id):
-        return None  # `c.insert(1, f(c))` / `:=` in the value: not provably index>=1 only
-    return base.id
+    store = isinstance(n, ast.Subscript) and isinstance(n.ctx, ast.Store)
+    base, idx = ((n.value, n.slice) if store else (n.func.value, n.args[0])
+                 if call and len(n.args) == 2 and not n.keywords else (None, None))
+    if not (isinstance(idx, ast.Constant) and type(idx.value) is int and idx.value >= 1
+            and isinstance(base, ast.Name) and scope is not None):
+        return None
+    return None if _b1104_names(getattr(n, "args", ()), _b1104_aliases(scope, base.id)) else base.id
 
 
 def _b1104_fixed_head(lit: "ast.AST | None", scope=None, name=None) -> bool:
-    """B-1104: non-empty, Starred-free literal, string head no shell/wrapper/python; with `scope`/
-    `name`, also no `name... = <value naming it or a walrus>` assignment in the scope."""
-    if scope is not None and any(isinstance(n, ast.Assign) and _b1104_names(n.targets, name)
-                                  and _b1104_names([n.value], name) for n in ast.walk(scope)):
+    """B-1104: non-empty Starred-free literal, str head no shell/wrapper/python; with `scope`, no alias store."""
+    al = _b1104_aliases(scope, name) if scope is not None else None
+    if al and any(isinstance(n, ast.Assign) and _b1104_names(n.targets, al) and _b1104_names([n.value], al)
+                  for n in ast.walk(scope)):
         return False
     head = lit.elts[0] if isinstance(lit, (ast.List, ast.Tuple)) and lit.elts else None
     return (isinstance(head, ast.Constant) and isinstance(head.value, str)
@@ -4636,10 +4646,10 @@ def _single_list_bindings_local(
                     else:
                         unsafe.add(t.id)  # bound to a non-literal -> unresolvable
                 elif isinstance(t, ast.Subscript) and isinstance(t.value, ast.Name):
-                    (idx_cand if _b1104_index_mutation(t) else unsafe).add(t.value.id)
+                    (idx_cand if _b1104_index_mutation(t, scope) else unsafe).add(t.value.id)
         elif isinstance(n, ast.Call):
             f = n.func
-            if _b1104_index_mutation(n):
+            if _b1104_index_mutation(n, scope):
                 idx_cand.add(f.value.id)  # B-1104
                 continue
             unsafe |= _call_mutates_list_head(n)  # B-1042: dunder / list.<mutator>(name, ...)
@@ -4741,7 +4751,7 @@ def _b1018_other_unsafe(scope: ast.AST, name: str, assign: ast.Assign) -> bool:
         if isinstance(n, (ast.Global, ast.Nonlocal)) and name in n.names:
             return True
     for n in _scope_own_nodes(scope):
-        if _b1104_index_mutation(n) == name and _b1104_fixed_head(assign.value, scope, name):
+        if _b1104_index_mutation(n, scope) == name and _b1104_fixed_head(assign.value, scope, name):
             continue  # B-1104
         if isinstance(n, ast.Name) and n.id == name and isinstance(n.ctx, (ast.Store, ast.Del)):
             if n is own_target:
@@ -6012,7 +6022,7 @@ def _b863_process_one(stmt, names, tree, shapes_of):
                     for sh in receiver_shapes:
                         sh.add_content(call.args[1])
                     return shapes_of
-                if _b1104_index_mutation(call) == f.value.id and all(  # B-1104
+                if _b1104_index_mutation(call, tree) == f.value.id and all(  # B-1104
                         sh.fresh and _b1104_fixed_head(ast.List(elts=[sh.a0], ctx=ast.Load()))
                         for sh in receiver_shapes):
                     for sh in receiver_shapes:
@@ -6811,8 +6821,8 @@ def _b1041_name_keeps_fixed_head(scope: ast.AST, name: str, tree: ast.AST) -> bo
         if any(x is not None and x.arg == name for x in params):
             return False
     lits = [n.value for n in _scope_own_nodes(scope) if isinstance(n, ast.Assign)
-            and isinstance(n.value, (ast.List, ast.Tuple)) and _b1104_names(n.targets, name)]
-    safe = [n for n in ast.walk(scope) if _b1104_index_mutation(n) == name and lits
+            and isinstance(n.value, (ast.List, ast.Tuple)) and _b1104_names(n.targets, {name})]
+    safe = [n for n in ast.walk(scope) if _b1104_index_mutation(n, scope) == name and lits
             and all(_b1104_fixed_head(x, scope, name) for x in lits)]
     recv_ids = frozenset(id(n.func.value if isinstance(n, ast.Call) else n.value) for n in safe)
     for n in (m for m in ast.walk(scope) if m not in safe):

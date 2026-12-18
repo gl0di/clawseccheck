@@ -116,3 +116,24 @@ def test_wrapper_form_bad_twins_stay_command_injection(lit, mut):
 ])
 def test_list_name_nested_in_the_written_value_stays_command_injection(body):
     assert _tt5("import sys, subprocess\n" + body) == CMD
+
+
+_H = "def mut(c):\n    c[0] = 'evil'\n    return 'x'\ncmd = ['git', sys.argv[1], 'z']\n"
+
+
+@pytest.mark.parametrize("body", [
+    "b = cmd\ncmd.insert(1, mut(b))\n",
+    "b = cmd\ncmd[2] = mut(b)\n",
+    "b = cmd\nif sys.argv[2]:\n    cmd.insert(1, mut(b))\n",
+    "g = lambda: mut(cmd)\ncmd.insert(1, g())\n",
+])
+def test_alias_of_the_list_in_the_written_value_stays_command_injection(body):
+    assert _tt5("import sys, subprocess\n" + _H + body + "subprocess.run(cmd)\n") == CMD
+
+
+@pytest.mark.parametrize("body", [
+    "other = ['x']\nb = other\ncmd.insert(1, mut(b))\n",
+    "cmd.insert(1, str(sys.argv[2]))\n",
+])
+def test_unrelated_names_in_the_written_value_stay_carved_out(body):
+    assert "TT5_CMD_INJECTION:crit" not in _tt5("import sys, subprocess\n" + _H + body + "subprocess.run(cmd)\n")
