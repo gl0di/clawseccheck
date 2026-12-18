@@ -70,3 +70,40 @@ def test_uvx_with_extra_package_is_still_judged_and_the_tool_too():
     assert any("'uvx extra'" in r for r in msgs), msgs
     _d, s = _vet_mcp_server("s", {"command": "uvx", "args": ["--with", "extra@1.0", "tool@2.0"]})
     assert not [r for r in s if "unpinned" in r], s
+
+
+# ---- fail-closed follow-up: unknown flags / subcommands never drop a package ----
+def test_unknown_flag_then_unpinned_pkg_is_flagged():
+    r = _unpinned("npx", ["--some-new-flag", "pkg"])
+    assert len(r) == 1 and "'npx pkg'" in r[0]
+
+
+def test_unknown_flag_value_pkg_judges_both_candidates():
+    assert _vet_mcp_package_specs("npx", ["--some-new-flag", "val", "pkg@1.0.0"]) == [
+        "val", "pkg@1.0.0"]
+    r = _unpinned("npx", ["--some-new-flag", "val", "pkg"])
+    assert len(r) == 1 and "'npx val'" in r[0]  # acceptable extra WARN naming the value
+
+
+def test_unrecognised_npm_subcommand_judges_all_positionals():
+    assert _vet_mcp_package_specs("npm", ["frobnicate", "pkg"]) == ["frobnicate", "pkg"]
+    assert _unpinned("npm", ["frobnicate", "pkg"])
+
+
+def test_npm_create_flagged():
+    r = _unpinned("npm", ["create", "foo"])
+    assert len(r) == 1 and "'npm foo'" in r[0]
+
+
+def test_uvx_p_is_python_value_flag():
+    assert _vet_mcp_package_specs("uvx", ["-p", "3.12", "tool"]) == ["tool"]
+    assert _unpinned("uvx", ["-p", "3.12", "tool"])
+
+
+def test_uvx_w_is_extra_package_flag():
+    assert _vet_mcp_package_specs("uvx", ["-w", "extra", "tool"]) == ["extra", "tool"]
+
+
+def test_npm_run_build_quiet():
+    assert not _unpinned("npm", ["run", "build"])
+    assert _vet_mcp_package_specs("npm", ["run", "build"]) == []

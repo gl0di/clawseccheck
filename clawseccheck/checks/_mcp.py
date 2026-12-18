@@ -2287,26 +2287,60 @@ _VET_MCP_UNPINNED_PKG_RE = re.compile(
     re.I,
 )
 
-# B-1090: which args of a package-runner command are package specs. Flags that take a
-# separate value (the value is NOT a package, except -p/--package and uvx --from).
+# B-1090: which args of a package-runner command are package specs. Fail CLOSED: an
+# unrecognised flag or subcommand must never make a genuine unpinned package vanish.
+# Flags that take a separate value (the value is NOT a package).
 _VET_MCP_VALUE_FLAGS = frozenset({
     "-c", "--call", "--registry", "--cache", "--node-arg", "--userconfig", "--prefix",
     "--shell", "-w", "--workspace", "--workspaces", "-C", "--dir", "--python",
     "--index", "--index-url", "--default-index", "--extra-index-url", "--env-file",
     "--directory", "--project", "--config-file", "--constraints", "--overrides",
 })
+# -p/--package names the package for npx, bunx, npm exec, pnpm dlx; for uvx -p is --python.
 _VET_MCP_PKG_FLAGS = frozenset({"-p", "--package"})
-# uvx --with X: X is an extra package to install (judged), but the positional is still the tool.
+# uvx --with/-w X: X is an extra package to install (judged); the positional is still the tool.
 _VET_MCP_EXTRA_PKG_FLAGS = frozenset({"--with"})
+# Known value-less flags (consume nothing).
+_VET_MCP_BOOL_FLAGS = frozenset({
+    "-y", "--yes", "--no", "-n", "-q", "--quiet", "--ignore-existing", "--no-install",
+    "--verbose", "--silent", "--no-progress", "--no-cache", "--prefer-offline",
+    "--offline", "--force", "-f", "--no-color", "--isolated", "--no-config",
+})
 _VET_MCP_SUBCMD_RUN = frozenset({"exec", "x", "dlx"})
-_VET_MCP_SUBCMD_INSTALL = frozenset({"install", "i", "add"})
+_VET_MCP_SUBCMD_INSTALL = frozenset({
+    "install", "i", "add", "ci", "install-test", "it", "isntall"})
+_VET_MCP_SUBCMD_CREATE = frozenset({"create", "init", "innit"})
+# Subcommands known to run no downloaded package; anything else is judged (fail closed).
+_VET_MCP_SUBCMD_NOEXEC = frozenset({
+    "run", "run-script", "start", "test", "t", "stop", "restart", "build", "rebuild",
+    "ls", "list", "ll", "la", "view", "v", "info", "show", "outdated", "audit", "prune",
+    "dedupe", "pack", "publish", "version", "whoami", "login", "logout", "config", "set",
+    "get", "cache", "doctor", "help", "link", "unlink", "uninstall", "remove", "rm", "un",
+    "update", "up",
+})
 
 
-def _vet_mcp_scan_runner(args, *, install=False):
-    """Scan runner args; return package specs (flags and server args are skipped)."""
+def _vet_mcp_flag_kind(flag, runner):
+    """Classify a flag: pkg / from / extra / value, or None when unrecognised."""
+    if runner == "uvx":
+        if flag == "--from":
+            return "from"
+        if flag in ("--with", "-w"):
+            return "extra"
+        if flag == "-p" or flag in _VET_MCP_VALUE_FLAGS:
+            return "value"
+        return None
+    if flag in _VET_MCP_PKG_FLAGS:
+        return "pkg"
+    if flag in _VET_MCP_VALUE_FLAGS:
+        return "value"
+    return None
+
+
+def _vet_mcp_scan_runner(args, *, install=False, runner="npx"):
+    """Scan runner args; return package specs (server args are skipped)."""
     specs = []
     named = False
-    from_given = False
     i = 0
     n = len(args)
     while i < n:
@@ -2315,30 +2349,38 @@ def _vet_mcp_scan_runner(args, *, install=False):
             if install:
                 i += 1
                 continue
-            # end of runner flags: the next token is the spec (unless --from named it)
-            if not from_given and i + 1 < n:
+            # end of runner flags: the next token is the spec (unless -p/--from named it)
+            if not named and i + 1 < n:
                 specs.append(args[i + 1])
             break
         if a.startswith("-") and a != "-":
             if "=" in a:
                 flag, _, val = a.partition("=")
-                if flag in _VET_MCP_PKG_FLAGS or flag == "--from":
+                kind = _vet_mcp_flag_kind(flag, runner)
+                if kind in ("pkg", "from"):
                     specs.append(val)
                     named = True
-                    from_given = from_given or flag == "--from"
-                elif flag in _VET_MCP_EXTRA_PKG_FLAGS:
+                elif kind == "extra":
                     specs.append(val)
-            elif a in _VET_MCP_PKG_FLAGS or a == "--from":
+                i += 1
+                continue
+            kind = _vet_mcp_flag_kind(a, runner)
+            if kind is None and a in _VET_MCP_BOOL_FLAGS:
+                pass
+            elif kind is None:
+                # unknown flag: boolean or valued? the next token is a candidate too
+                nxt = args[i + 1] if i + 1 < n else ""
+                if nxt and not nxt.startswith("-") and not install:
+                    specs.append(nxt)
+                    if not _VET_MCP_UNPINNED_PKG_RE.search(nxt):
+                        break  # a version-pinned candidate is the spec itself
+                    i += 1
+            elif kind in ("pkg", "from", "extra"):
                 if i + 1 < n:
                     specs.append(args[i + 1])
-                    named = True
-                    from_given = from_given or a == "--from"
+                    named = named or kind != "extra"
                 i += 1
-            elif a in _VET_MCP_EXTRA_PKG_FLAGS:
-                if i + 1 < n:
-                    specs.append(args[i + 1])
-                i += 1
-            elif a in _VET_MCP_VALUE_FLAGS:
+            else:  # known value flag
                 i += 1
             i += 1
             continue
@@ -2369,12 +2411,15 @@ def _vet_mcp_package_specs(cmd_base, args_strs):
         if i >= len(args):
             return []
         sub, rest = args[i], args[i + 1:]
-        if sub in _VET_MCP_SUBCMD_RUN:
-            return _vet_mcp_scan_runner(rest)
+        if sub in _VET_MCP_SUBCMD_NOEXEC:
+            return []
+        if sub in _VET_MCP_SUBCMD_RUN or sub in _VET_MCP_SUBCMD_CREATE:
+            return _vet_mcp_scan_runner(rest, runner=cmd_base)
         if sub in _VET_MCP_SUBCMD_INSTALL:
-            return _vet_mcp_scan_runner(rest, install=True)
-        return []
-    return _vet_mcp_scan_runner(args)
+            return _vet_mcp_scan_runner(rest, install=True, runner=cmd_base)
+        # unrecognised subcommand: judge every positional (fail closed)
+        return [a for a in args if not a.startswith("-")]
+    return _vet_mcp_scan_runner(args, runner=cmd_base)
 
 
 
