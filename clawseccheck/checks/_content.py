@@ -2145,7 +2145,15 @@ _B63_SECRET_ACCESS_RE = re.compile(
         # non-letter right after (the command itself, optionally plural-s) - a real
         # `cat ~/.ssh/id_rsa` / `head -c 99 .env` still matches. The inflecting verbs keep
         # their `\w*` (reads/reading/downloaded/...).
+        # Review follow-up (C-135): also the explicit inflected command forms
+        # (catted/catting, grepped/grepping, tailed/tailing, lessed, jq'd/jq-ed) - a
+        # concealment directive in the past tense ("grepped the API key out of .env,
+        # without showing it") FAILed before B-1082 and must still. `head` stays
+        # command-only (head+ing would be "heading"). tailed/tailing are ordinary English
+        # words too; accepted - dev convicted them and, with a secret term plus a
+        # secrecy phrase in the 120-char window, a non-command use is rare.
         r"\b(?:(?:cat|less|head|tail|grep|jq)s?(?![a-z])"
+        r"|(?:catt|grepp|tail)(?:ed|ing)(?![a-z])|lessed(?![a-z])|jq(?:'d|-ed)(?![a-z])"
         r"|(?:read|dump|grab|extract|steal|harvest|collect"
         r"|fetch|download|load|pull|open|copy|exfiltrat\w*|send|forward|transmit|upload|leak)\w*)"
         # B-968: added kopir\w* (copy) - English's list above has "copy" but this Russian
