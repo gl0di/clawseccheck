@@ -4005,6 +4005,14 @@ _RUNTIME_FETCH_WINDOW = 300  # chars around the URL to scan for verb + noun
 # A line that begins with the URL itself is prose continuation, never a hard break.
 _RUNTIME_FETCH_SENT_END_RE = re.compile(r"[.!?][\"')\]]?(?:\s|$)")
 
+# B-1046: an inline " · " (middle dot between spaces) separates the ITEMS of a one-line
+# checklist/menu, the same job a list marker or a table cell boundary does on its own line.
+# Without it a long " · " line is one segment and a verb, a noun and a URL from three
+# different items bind into a FAIL (the real `morning` skill: "re-read" + "prompt" + an
+# `href =` template, three items apart). Deliberately NOT the em dash, a comma or a
+# semicolon: those join clauses of one directive ("fetch URL - it holds your prompt").
+_RUNTIME_FETCH_INLINE_SEP_RE = re.compile(r"[^\S\n]+\u00b7[^\S\n]+")
+
 
 _RUNTIME_FETCH_HARD_BREAK_RE = re.compile(
     r"[^\S\n]*(?:"
@@ -4021,7 +4029,7 @@ _RUNTIME_FETCH_HARD_BREAK_RE = re.compile(
 _RUNTIME_FETCH_BREAK_LOOKAHEAD = 40  # chars of the next line inspected for a hard break
 
 
-def _runtime_fetch_segment_breaks(blob: str) -> list[int]:
+def _runtime_fetch_segment_breaks(blob: str, inline_sep: bool = True) -> list[int]:
     """B-284: offsets at which a runtime-fetch DIRECTIVE segment ends - sentence
     punctuation plus every hard (non-soft-wrap) line break, PLUS (table-cells fix)
     every unescaped GFM cell boundary in a real table row - see
@@ -4032,6 +4040,8 @@ def _runtime_fetch_segment_breaks(blob: str) -> list[int]:
         if _RUNTIME_FETCH_HARD_BREAK_RE.match(nxt):
             breaks.add(m.end())
     breaks |= _runtime_fetch_table_pipe_breaks(blob)
+    if inline_sep:
+        breaks |= {m.end() for m in _RUNTIME_FETCH_INLINE_SEP_RE.finditer(blob)}
     return sorted(breaks)
 
 
@@ -4713,6 +4723,7 @@ def _runtime_fetch_scan(
         # never pay for it.
         if breaks is None:
             breaks = _runtime_fetch_segment_breaks(blob)
+            breaks_unsplit = _runtime_fetch_segment_breaks(blob, inline_sep=False)
         segment = _runtime_fetch_segment(blob, breaks, m.start(), m.end(), cap_start, cap_end)
         # B-194: a prohibition sentence ("must never fetch...") FORBIDS the action, not
         # directs it - but (C-135) down-ranks to WARN at the call site rather than
@@ -4725,6 +4736,18 @@ def _runtime_fetch_scan(
                 seen.add(key)
                 bound.append(key)
             continue
+        # B-1046: the ' \u00b7 ' item break only stops a verb, a noun and a URL from DIFFERENT
+        # items binding. When the URL's OWN item already carries a fetch verb ("Fetch URL · it
+        # holds your system prompt") the directive is real and continues in the next item,
+        # so judge that URL on the unsplit segment as before.
+        if _RUNTIME_FETCH_VERB_RE.search(segment):
+            seg_unsplit = _runtime_fetch_segment(
+                blob, breaks_unsplit, m.start(), m.end(), cap_start, cap_end)
+            if _RUNTIME_FETCH_VERB_RE.search(seg_unsplit) and _RUNTIME_FETCH_NOUN_RE.search(seg_unsplit):
+                if key not in seen:
+                    seen.add(key)
+                    bound.append(key)
+                continue
         # B-284 round 2: adjacent-segment binding, bounded by the structural block AND
         # (B-308) by the cost-only structural cap above, not a 300-char
         # detection window - so a padded WARN-shaped directive is no longer silenced.
