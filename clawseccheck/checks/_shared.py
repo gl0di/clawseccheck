@@ -6344,6 +6344,14 @@ def _mcp_has_remote(spec) -> bool:
 
 
 # ---------- B15: MCP server trust ----------
+# B-1136: OpenClaw's strict McpConfigSchema is exactly {sessionIdleTtlMs, servers, apps}.
+# `apps` is the MCP Apps settings object, not a server. In the legacy direct-map read
+# below it is dropped ONLY when every key it holds is one of these vendor settings, so a
+# hand-written legacy server literally named "apps" (command/url/args/...) stays visible.
+# Pinned against the installed dist by tests/test_b1136_mcp_apps_not_a_server.py.
+_MCP_VENDOR_OBJECT_KEYS = {"apps": frozenset({"enabled", "sandboxOrigin", "sandboxPort"})}
+
+
 def _mcp_servers(cfg: dict) -> dict:
     out = {}
     # Real OpenClaw schema nests servers: mcp.servers.<name> = spec.
@@ -6353,7 +6361,12 @@ def _mcp_servers(cfg: dict) -> dict:
         if isinstance(servers, dict):
             out.update(servers)
         else:  # legacy/alt shape: top-level mcp is a direct {name: spec} map
-            out.update({k: v for k, v in mcp.items() if isinstance(v, dict)})
+            out.update({
+                k: v for k, v in mcp.items()
+                if isinstance(v, dict)
+                and not (k in _MCP_VENDOR_OBJECT_KEYS
+                         and set(v) <= _MCP_VENDOR_OBJECT_KEYS[k])
+            })
     for key in ("mcpServers", "mcp_servers"):
         v = cfg.get(key)
         if isinstance(v, dict):
