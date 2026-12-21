@@ -20766,6 +20766,34 @@ def _sh_loop_regions(kw: str, text: str) -> list:
     return out
 
 
+def _sh_header_cmdsub_offsets(text: str, hs: int, he: int) -> set:
+    """B-1028: offsets in `text[hs:he]` (a `for` word list) inside a `$(...)` or
+    backtick command substitution. The shell RUNS those, so B-936's header blanking
+    must never erase them. Unbalanced -> the span runs to `he` (fail closed: visible)."""
+    keep: set = set()
+    i = hs
+    while i < he:
+        c = text[i]
+        if c == "$" and i + 1 < he and text[i + 1] == "(":
+            depth, j = 1, i + 2
+            while j < he and depth:
+                if text[j] == "(":
+                    depth += 1
+                elif text[j] == ")":
+                    depth -= 1
+                j += 1
+            keep.update(range(i, j))
+            i = j
+        elif c == "`":
+            j = text.find("`", i + 1, he)
+            j = he if j == -1 else j + 1
+            keep.update(range(i, j))
+            i = j
+        else:
+            i += 1
+    return keep
+
+
 def _sh_loop_cred_exfil_lines(source: str, masked: str) -> tuple:
     """B-894: 1-indexed lines where a `for`-loop-bound credential should make
     SHELL_CRED_EXFIL fire, ON TOP OF (never in place of) the existing literal checks in
@@ -20820,7 +20848,10 @@ def _sh_loop_cred_exfil_lines(source: str, masked: str) -> tuple:
         return set(), set(), masked
     header_chars = list(masked)
     for _var, _fw, _rw, _bs, _cut, _be, hs, he in regions:
+        keep = _sh_header_cmdsub_offsets(text, hs, min(he, len(header_chars)))
         for k in range(hs, min(he, len(header_chars))):
+            if k in keep:
+                continue
             # A backslash-continued word list spans multiple PHYSICAL lines in
             # `masked` even though `text`/`kw` joined it into one logical segment
             # (same-length substitution -- see _sh_loop_join_continuations). Never
