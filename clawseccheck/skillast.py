@@ -4289,6 +4289,63 @@ def _call_mutates_list_head(n: ast.Call) -> set:
 _WIN_EXEC_SUFFIXES = (".exe", ".com", ".bat", ".cmd")
 
 
+def _b1104_names(nodes, names) -> bool:  # B-1104: mentions one of `names`, or has a walrus/lambda
+    return any(isinstance(y, (ast.NamedExpr, ast.Lambda)) or getattr(y, "id", 0) in names
+               for a in nodes if isinstance(a, ast.AST) for y in ast.walk(a))
+
+
+_B1104_CONTAINER_ADDS = frozenset({"append", "extend", "insert", "add", "update", "setdefault",
+                                   "appendleft", "extendleft"})
+
+
+def _b1104_aliases(scope, name) -> set:  # B-1104: `name` + names bound (fixpoint) from it
+    out, defs = {name}, (ast.FunctionDef, ast.AsyncFunctionDef)
+    while new := ({x.id for n in ast.walk(scope) if _b1104_names(
+            [getattr(n, "value", None) or getattr(n, "iter", None) or getattr(n, "context_expr", None)
+             or (n if isinstance(n, defs) and n is not scope else None)], out)
+            for t in (getattr(n, "targets", None) or [getattr(n, "target", None) or getattr(n, "optional_vars", None)
+                                                      or (ast.Name(id=n.name) if isinstance(n, defs) else None)])
+            if t is not None for x in ast.walk(t) if isinstance(x, ast.Name)} | {
+            x.id for n in ast.walk(scope) if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+            and n.func.attr in _B1104_CONTAINER_ADDS  # `box.append(cmd)`: the container now holds it
+            and _b1104_names([*n.args, *(k.value for k in n.keywords)], out)
+            for x in ast.walk(n.func.value) if isinstance(x, ast.Name)}) - out:
+        out |= new
+    return out
+
+
+def _b1104_index_mutation(n: ast.AST, scope=None) -> "str | None":
+    """B-1104: list name of `name.insert(K, x)` / `name[K] = x`, K an int literal >= 1; None when the
+    value names an alias of the list, a lambda or `:=` (it may reach index 0)."""
+    call = isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "insert"
+    store = isinstance(n, ast.Subscript) and isinstance(n.ctx, ast.Store)
+    base, idx = ((n.value, n.slice) if store else (n.func.value, n.args[0])
+                 if call and len(n.args) == 2 and not n.keywords else (None, None))
+    if not (isinstance(idx, ast.Constant) and type(idx.value) is int and idx.value >= 1
+            and isinstance(base, ast.Name) and scope is not None):
+        return None
+    al = _b1104_aliases(scope, base.id)
+    if any(isinstance(d, _NESTED_SCOPE_NODES) and d is not scope  # a closure may rewrite it
+           and any(getattr(y, "id", 0) in al for y in ast.walk(d)) for d in ast.walk(scope)):
+        return None
+    if any(isinstance(d, (ast.Global, ast.Nonlocal)) and al & set(d.names) for d in ast.walk(scope)):
+        return None  # a global/nonlocal declaration lets another scope rebind or mutate it
+    return None if _b1104_names(getattr(n, "args", ()), al) else base.id
+
+
+def _b1104_fixed_head(lit: "ast.AST | None", scope=None, name=None) -> bool:
+    """B-1104: non-empty Starred-free literal, str head no shell/wrapper/python; with `scope`, no alias store."""
+    al = _b1104_aliases(scope, name) if scope is not None else None
+    if al and any(isinstance(n, ast.Assign) and _b1104_names(n.targets, al) and _b1104_names([n.value], al)
+                  for n in ast.walk(scope)):
+        return False
+    head = lit.elts[0] if isinstance(lit, (ast.List, ast.Tuple)) and lit.elts else None
+    return (isinstance(head, ast.Constant) and isinstance(head.value, str)
+            and not any(isinstance(e, ast.Starred) for e in lit.elts)
+            and not _prog_name_could_become_shell_indirect(lit.elts)
+            and _argv0_basename(head.value) not in _PYTHON_INTERPRETERS)
+
+
 def _argv0_basename(value: str) -> str:
     """B-1023: the comparable program name of a literal argv[0] -- directory part (either
     slash) dropped, lowercased, then Windows name normalisation undone so `sh.exe`,
@@ -4589,6 +4646,7 @@ def _single_list_bindings_local(
     # once `bindings` is complete.
     trailing_mutated: set[str] = set()
     conditional: dict = {}  # B-1018: name -> its one conditionally-reached literal Assign
+    idx_cand: set[str] = set()  # B-1104: index>=1 writes, judged below
     for n in _scope_own_nodes(scope):
         if isinstance(n, ast.Assign):
             for t in n.targets:
@@ -4605,9 +4663,12 @@ def _single_list_bindings_local(
                     else:
                         unsafe.add(t.id)  # bound to a non-literal -> unresolvable
                 elif isinstance(t, ast.Subscript) and isinstance(t.value, ast.Name):
-                    unsafe.add(t.value.id)  # cmd[0] = ... could replace the program
+                    (idx_cand if _b1104_index_mutation(t, scope) else unsafe).add(t.value.id)
         elif isinstance(n, ast.Call):
             f = n.func
+            if _b1104_index_mutation(n, scope):
+                idx_cand.add(f.value.id)  # B-1104
+                continue
             unsafe |= _call_mutates_list_head(n)  # B-1042: dunder / list.<mutator>(name, ...)
             if isinstance(f, ast.Attribute) and isinstance(f.value, ast.Name):
                 if f.attr in _ARGV0_INVALIDATING_MUTATORS:
@@ -4630,6 +4691,8 @@ def _single_list_bindings_local(
             and isinstance(n.target.value, ast.Name)
         ):
             unsafe.add(n.target.value.id)  # B-1042: `cmd[0] += "x"`
+    for name in idx_cand:  # B-1104: judged like `.append` on a fixed-head literal, else unsafe
+        (trailing_mutated if _b1104_fixed_head(bindings.get(name), scope, name) else unsafe).add(name)
     for name in sorted(trailing_mutated):
         # B-1042: `a = []` whose HEAD arrives through `.append`/`.extend`/`+=`
         empty = bindings.get(name)
@@ -4705,6 +4768,8 @@ def _b1018_other_unsafe(scope: ast.AST, name: str, assign: ast.Assign) -> bool:
         if isinstance(n, (ast.Global, ast.Nonlocal)) and name in n.names:
             return True
     for n in _scope_own_nodes(scope):
+        if _b1104_index_mutation(n, scope) == name and _b1104_fixed_head(assign.value, scope, name):
+            continue  # B-1104
         if isinstance(n, ast.Name) and n.id == name and isinstance(n.ctx, (ast.Store, ast.Del)):
             if n is own_target:
                 continue
@@ -5974,6 +6039,12 @@ def _b863_process_one(stmt, names, tree, shapes_of):
                     for sh in receiver_shapes:
                         sh.add_content(call.args[1])
                     return shapes_of
+                if _b1104_index_mutation(call, _b1041_binding_scope(call, tree)) == f.value.id and all(  # B-1104
+                        sh.fresh and _b1104_fixed_head(ast.List(elts=[sh.a0], ctx=ast.Load()))
+                        for sh in receiver_shapes):
+                    for sh in receiver_shapes:
+                        sh.add_content(call.args[1])
+                    return shapes_of
                 raise _B863OutOfDomain(("insert_not_len", stmt))
             if attr == "copy" and not call.args and not call.keywords:
                 return shapes_of  # bare, discarded -- a no-op
@@ -6706,18 +6777,18 @@ def _b1041_binding_scope(node: ast.Call, tree: ast.AST) -> "ast.AST | None":
     return None
 
 
-def _b1041_uses_are_plain(scope: ast.AST, name: str) -> bool:
+def _b1041_uses_are_plain(scope: ast.AST, name: str, safe_ids: frozenset = frozenset()) -> bool:
     """B-1041: is EVERY mention of `name` under `scope` (nested scopes included) one of: a
     plain store handled by the caller (assignment / `+=` target), an argument of an
     exec-sink call, the receiver of `.append(...)` / `.extend(...)`, or the left operand of
     `+`? Anything else -- aliasing (`x = name`), passing it to another call (`setitem(name,
     ...)`, `f(name)`), a container, another attribute (`name.insert`, `name.__setitem__`,
     `name.copy`), a subscript or slice (read, write or `del`), iteration -- might let the
-    head change behind the analysis, so the carve-out refuses."""
+    head change behind the analysis, so the carve-out refuses. (`safe_ids`, B-1104: index>=1 writes.)"""
     parents = {c: n for n in ast.walk(scope) for c in ast.iter_child_nodes(n)}
     for n in ast.walk(scope):
-        if not (isinstance(n, ast.Name) and n.id == name):
-            continue
+        if not (isinstance(n, ast.Name) and n.id == name) or id(n) in safe_ids:
+            continue  # (`safe_ids`: the receiver Name node of an index>=1 write, nothing else)
         if isinstance(n.ctx, (ast.Store, ast.Del)):
             par = parents.get(n)
             if isinstance(n.ctx, ast.Del) or not isinstance(par, (ast.Assign, ast.AugAssign)):
@@ -6766,7 +6837,12 @@ def _b1041_name_keeps_fixed_head(scope: ast.AST, name: str, tree: ast.AST) -> bo
         params = [*a.posonlyargs, *a.args, *a.kwonlyargs, a.vararg, a.kwarg]
         if any(x is not None and x.arg == name for x in params):
             return False
-    for n in ast.walk(scope):
+    lits = [n.value for n in _scope_own_nodes(scope) if isinstance(n, ast.Assign)
+            and isinstance(n.value, (ast.List, ast.Tuple)) and _b1104_names(n.targets, {name})]
+    safe = [n for n in ast.walk(scope) if _b1104_index_mutation(n, scope) == name and lits
+            and all(_b1104_fixed_head(x, scope, name) for x in lits)]
+    recv_ids = frozenset(id(n.func.value if isinstance(n, ast.Call) else n.value) for n in safe)
+    for n in (m for m in ast.walk(scope) if m not in safe):
         if isinstance(n, (ast.Global, ast.Nonlocal)) and name in n.names:
             return False
         if isinstance(n, ast.Call):
@@ -6790,7 +6866,7 @@ def _b1041_name_keeps_fixed_head(scope: ast.AST, name: str, tree: ast.AST) -> bo
         for n in ast.walk(tree)
     ):
         return False  # a star-import can bind any name
-    if not _b1041_uses_are_plain(scope, name):
+    if not _b1041_uses_are_plain(scope, name, recv_ids):
         return False
     own = list(_scope_own_nodes(scope))
     ok_targets: set = set()
