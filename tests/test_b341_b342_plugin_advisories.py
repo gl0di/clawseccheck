@@ -465,21 +465,61 @@ def test_b342_allow_deny_canonical_id_case_difference_is_a_collision():
 
 
 def test_b342_allow_deny_case_difference_alone_is_not_a_collision():
-    """Grounding correction (2026.9.x; on openclaw@2026.10.2 the vendor lowercases a miss
-    -- executed 2026-10-12, normalizePluginId("Memory-Core") === "memory-core" -- so this
-    pin documents the mirror's current behaviour, not the newest vendor's): the real
-    `normalizePluginId` (config-state-CtMlHVRM.js
-    :17-23) does NOT lowercase arbitrary ids OUTSIDE the built-in alias table -- it only
-    trims them and falls back to the case-preserved original on an alias-lookup miss. So
-    a bare case difference on an id that is NOT in that table (like `memory-core`, which
-    is never a built-in alias target -- confirmed separately) is not treated as a
-    collision. Contrast the alias-table self-entry case above (`google`/`Google`), where
-    the lookup IS case-insensitive because the id is a member of the table."""
+    """B-1032 (name kept for history; behaviour flipped): on openclaw@2026.10.2 the vendor
+    lowercases a non-alias id too (normalizePluginId("Memory-Core") === "memory-core"), so
+    allow ['Memory-Core'] + deny ['memory-core'] is ONE id (deny wins) and is a collision."""
     cfg = {
         "plugins": {
             "slots": {"memory": "none"},
             "allow": ["Memory-Core"],
             "deny": ["memory-core"],
+        }
+    }
+    f = check_plugin_slots_and_deny(_ctx(cfg))
+    assert f.status == WARN
+    joined = " ".join(f.evidence or [])
+    assert "Memory-Core" in joined and "memory-core" in joined
+
+
+def test_b342_mixed_case_alias_pair_is_a_collision():
+    cfg = {
+        "plugins": {
+            "slots": {"memory": "none"},
+            "allow": ["GOOGLE-GEMINI-CLI"],
+            "deny": ["google"],
+        }
+    }
+    assert check_plugin_slots_and_deny(_ctx(cfg)).status == WARN
+
+
+def test_b342_disjoint_lists_pass():
+    cfg = {
+        "plugins": {
+            "slots": {"memory": "none"},
+            "allow": ["Alpha"],
+            "deny": ["beta"],
+        }
+    }
+    assert check_plugin_slots_and_deny(_ctx(cfg)).status == PASS
+
+
+def test_b342_whitespace_padded_id_is_a_collision():
+    cfg = {
+        "plugins": {
+            "slots": {"memory": "none"},
+            "allow": ["  Memory-Core "],
+            "deny": ["memory-core"],
+        }
+    }
+    assert check_plugin_slots_and_deny(_ctx(cfg)).status == WARN
+
+
+def test_b342_blank_and_non_string_ids_are_ignored():
+    cfg = {
+        "plugins": {
+            "slots": {"memory": "none"},
+            "allow": ["", "  ", None, 5],
+            "deny": ["", "  ", None, 5],
         }
     }
     assert check_plugin_slots_and_deny(_ctx(cfg)).status == PASS
