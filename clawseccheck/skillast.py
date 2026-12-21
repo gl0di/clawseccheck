@@ -32,6 +32,7 @@ from urllib.parse import urlparse
 
 from . import credglob as _credglob
 from . import curlargv as _curlargv
+from . import fifoshell as _fifoshell
 from . import shellwords as _shellwords
 from . import shippedexec as _shippedexec
 from .scanbudget import ScanBudgetExceeded
@@ -19968,165 +19969,13 @@ def _sh_stored_inline(line: str, env: dict, budget: list) -> tuple:
     return sub(_SH_STORED_BARE_USE_RE, False, line), spill
 
 
-# B-1048: the named-pipe reverse shell (`mkfifo f; cat f | sh -i 2>&1 | nc H P > f`): a FIFO the
-# file made is READ and WRITTEN inside ONE pipeline holding a bare interactive shell and a
-# network client. A script/`-c` shell, a net tool not writing back, or a non-fifo stays silent.
-_SH_FIFO_SHELLS = frozenset({"sh", "bash", "dash", "zsh", "ash", "ksh"})
-_SH_FIFO_NETS = frozenset(
-    {"nc", "ncat", "netcat", "nc.openbsd", "nc.traditional", "socat", "telnet"}
-)
-_SH_FIFO_WRAP = frozenset({"sudo", "command", "exec", "nohup", "env", "builtin", "busybox"})
-_SH_FIFO_KEYWORDS = frozenset({"do", "then", "else", "elif", "{", "!", "time"})
-_SH_FIFO_ASSIGN_RE = re.compile(r"(?:^|[\s;&|(])([A-Za-z_]\w*)=([^\s;&|()]+)")
-_SH_FIFO_REDIR_RE = re.compile(r"^(\d*)(>>?|<)(?!&)(.*)$")
-
-
-def _sh_fifo_pipelines(line: str, mask) -> list:
-    """`[[stage words]]` per pipeline of one logical line (unquoted `;` `&&` `||` `&` `(` `)`
-    backtick end a pipeline, an unquoted `|` / `|&` ends a stage; quotes are stripped)."""
-    pipes, stages, cur = [], [], []
-    n = len(line)
-
-    def word_end():
-        if cur:
-            stages[-1].append("".join(cur).strip("'\""))
-            cur.clear()
-
-    def stage_end():
-        word_end()
-        stages.append([])
-
-    def pipe_end():
-        stage_end()
-        pipes.append([w for w in stages if w])
-        stages.clear()
-        stages.append([])
-
-    stages.append([])
-    i = 0
-    while i < n:
-        c = line[i]
-        two = line[i : i + 2]
-        if mask[i]:
-            cur.append(c)
-        elif c.isspace():
-            word_end()
-        elif two == "||" or two == "&&":
-            pipe_end()
-            i += 1
-        elif two == "|&":
-            stage_end()
-            i += 1
-        elif c == "|":
-            stage_end()
-        elif c == "&" and not (i and line[i - 1] in "<>") and line[i + 1 : i + 2] not in (">", "&"):
-            pipe_end()
-        elif c in ";()`":
-            pipe_end()
-        else:
-            cur.append(c)
-        i += 1
-    pipe_end()
-    return [p for p in pipes if p]
-
-
-def _sh_fifo_cmd(words: list) -> int:
-    """Index of the command word of one stage: past loop/branch keywords, wrappers (incl.
-    `timeout [opts] DURATION` and `busybox`), their flags, and `VAR=val` prefixes."""
-    i, n = 0, len(words)
-    while i < n:
-        w = words[i]
-        if w in _SH_FIFO_KEYWORDS or w in _SH_FIFO_WRAP:
-            i += 1
-        elif w == "timeout":
-            i += 1
-            while i < n and words[i].startswith("-"):
-                i += 1
-            i += 1  # the duration
-        elif i and words[i].startswith("-") and words[i - 1] in _SH_FIFO_WRAP:
-            i += 1
-        elif "=" in w.split("/")[0] and not w.startswith("-"):
-            i += 1
-        else:
-            break
-    return min(i, n)
-
-
-def _sh_fifo_stage(words: list) -> tuple:
-    """`(kind, reads, writes)`: kind shell|net|other; reads/writes are redirect/cat paths."""
-    k = _sh_fifo_cmd(words)
-    if k >= len(words):
-        return "other", [], []
-    name = words[k].rsplit("/", 1)[-1]
-    reads, writes, args, j = [], [], [], k + 1  # redirect targets / operands
-    while j < len(words):
-        m = _SH_FIFO_REDIR_RE.match(words[j])
-        if re.match(r"^\d*[<>]&", words[j]):  # fd dup (`2>&1`): not an operand
-            pass
-        elif m:
-            tgt = m.group(3) or (words[j + 1] if j + 1 < len(words) else "")
-            j += 0 if m.group(3) else 1
-            if m.group(2) == "<":
-                if m.group(1) in ("", "0"):
-                    reads.append(tgt)
-            else:
-                writes.append(tgt)
-        else:
-            args.append(words[j])
-        j += 1
-    if name in _SH_FIFO_SHELLS:
-        # only a BARE interactive shell (flags only: no `-c`, no script operand) is the
-        # reverse-shell shell; `sh deploy.sh` / `sh -c 'filter'` is an ordinary filter
-        if all(a.startswith("-") and not (a[1:2] != "-" and "c" in a) for a in args):
-            return "shell", reads, writes
-        return "other", reads, writes
-    if name in _SH_FIFO_NETS and args or (name == "openssl" and "s_client" in args):
-        return "net", reads, writes
-    if name == "cat":
-        reads += [a for a in args if not a.startswith("-")]
-    return "other", reads, writes
-
-
-def _sh_fifo_revshell(line: str, fifos: set) -> bool:
-    """True when `line` closes the named-pipe loop; adds FIFOs it creates to `fifos`."""
-    vals = {m.group(1): m.group(2).strip("'\"") for m in _SH_FIFO_ASSIGN_RE.finditer(line)}
-    if vals:
-        line = re.sub(
-            r"\$(?:\{(\w+)\}|(\w+))",
-            lambda m: vals.get(m.group(1) or m.group(2), m.group(0)),
-            line,
-        )
-    hit = False
-    for stages in _sh_fifo_pipelines(line, _sh_rev_quote_mask(line)):
-        head = stages[0]
-        k = _sh_fifo_cmd(head)
-        cmd = head[k].rsplit("/", 1)[-1] if k < len(head) else ""
-        if cmd == "mkfifo":
-            fifos.update(
-                w for i, w in enumerate(head[k + 1 :], k + 1) if w[:1] != "-" and head[i - 1] != "-m"
-            )
-        elif cmd == "mknod" and head[-1] == "p" and len(head) > k + 2:
-            fifos.add(next(w for w in head[k + 1 :] if not w.startswith("-")))
-        if len(stages) < 2 or not fifos:
-            continue
-        info = [_sh_fifo_stage(st) for st in stages]
-        kinds = {kd for kd, _, _ in info}
-        if "shell" not in kinds or "net" not in kinds:
-            continue
-        reads = {p for _, r, _ in info for p in r}
-        writes = {p for _, _, w in info for p in w}
-        if reads & writes & fifos:
-            hit = True
-    return hit
-
-
 def _sh_reverse_shell_lines(masked: str) -> list:
     """`[(physical_line, shape)]` for every logical line of `masked` (whole-line comments
     already blanked) carrying a reverse-shell primitive -- see the C-630 block above."""
     joined = _sh_loop_join_continuations(masked)
     hits = []
     open_fds: set = set()
-    fifos: set = set()  # B-1048: named pipes this file created
+    fifo = _fifoshell.FifoState(_sh_rev_quote_mask)  # B-1048/B-1142: named-pipe reverse shell
     var_env: dict = {}  # B-1062: variables holding one plain quoted literal
     inline_budget = [_SH_STORED_FILE_MAX]
     spill_memo: dict = {}  # (literal, open fds) -> shape | None
@@ -20137,13 +19986,13 @@ def _sh_reverse_shell_lines(masked: str) -> list:
         seg = pos
         ln += masked.count("\n", pos, pos + len(raw)) + 1
         pos += len(raw) + 1
-        if fifos or "mkfifo" in raw or "mknod" in raw:
+        if fifo.active(raw):
             fl, fb, k = raw, [], masked.find("\n", seg, seg + len(raw))
             while "#" in raw and k != -1:
                 fb.append(k - seg)
                 k = masked.find("\n", k + 1, seg + len(raw))
             fl = _sh_rev_lex(fl, fb)[1] if "#" in raw else fl
-            if _sh_fifo_revshell(fl, fifos):
+            if fifo.feed(fl):
                 hits.append((here, "fifo_shell"))
         track = bool(var_env) or "=" in raw  # B-1062: assignments / rebinds / run sites
         if not track and not _SH_REV_CUE_RE.search(raw) and not (open_fds and "&" in raw):
