@@ -101,3 +101,30 @@ def test_b194_flags_unchanged_on_old_or_unknown(tmp_path, version):
         _ctx(tmp_path, _sec(allowInsecurePath=True), version)).status == FAIL
     assert check_secrets_provider_exec(
         _ctx(tmp_path, _sec(allowSymlinkCommand=True), version)).status == WARN
+
+
+def _stamped(cfg, stamp):
+    cfg = dict(cfg)
+    cfg["meta"] = {"lastTouchedVersion": stamp}
+    return cfg
+
+
+@pytest.mark.parametrize("version", [None, "", "2026.7.35-beta.1", "2026.7.35"])
+@pytest.mark.parametrize("stamp", ["2026.8.1", "9999.1.1"])
+def test_stamp_only_modern_keeps_verdicts(tmp_path, version, stamp):
+    """A forgeable config stamp must never clear the retired-flag verdicts."""
+    cfg = _stamped(_ip({"enabled": True, "exec": _hook(allowInsecurePath=True)}), stamp)
+    assert check_install_policy_gate(_ctx(tmp_path, cfg, version)).status == FAIL
+    cfg = _stamped(_ip({"enabled": True, "exec": _hook(
+        allowInsecurePath=True, trustedDirs=["/usr/local/bin"])}), stamp)
+    assert check_install_policy_gate(_ctx(tmp_path, cfg, version)).status == WARN
+    cfg = _stamped(_sec(allowInsecurePath=True), stamp)
+    assert check_secrets_provider_exec(_ctx(tmp_path, cfg, version)).status == FAIL
+    cfg = _stamped(_sec(allowSymlinkCommand=True), stamp)
+    assert check_secrets_provider_exec(_ctx(tmp_path, cfg, version)).status == WARN
+
+
+@pytest.mark.parametrize("version", ["2026.12.16", "2026.8.1"])
+def test_installed_modern_passes_even_with_old_stamp(tmp_path, version):
+    cfg = _stamped(_ip({"enabled": True, "exec": _hook(allowInsecurePath=True)}), "2026.7.1")
+    assert check_install_policy_gate(_ctx(tmp_path, cfg, version)).status == PASS

@@ -89,6 +89,7 @@ from ._shared import (
     _numeric_version,  # B396
     _RETIRED_STATE_BRIDGE_VERSION,  # C-686
     _openclaw_generation,
+    _SCHEMA_MODERN_MIN,
     _finding,
     _has_approval_gate,
     _hint,
@@ -3617,6 +3618,16 @@ def check_dependency_tree_hooks(ctx: Context) -> Finding:
 # carries none of the risk it would in a shell-run string (unlike B167's
 # plugins.entries.<name>.config.appServer.command reuse case, which IS shell-shaped).
 # Transplanting that detector here would be an ungrounded, FP-prone reuse; skipped.
+def _installed_build_is_modern(ctx) -> bool:
+    """True only when the INSTALLED OpenClaw is known and >= 2026.8.1 (B-1137).
+
+    Unlike `_openclaw_generation` this ignores `meta.lastTouchedVersion`: the stamp is
+    forgeable and survives a downgrade, so it must never clear a verdict.
+    """
+    installed = _numeric_version(getattr(ctx, "installed_dist_version", None))
+    return installed is not None and installed >= _SCHEMA_MODERN_MIN
+
+
 def check_install_policy_gate(ctx: Context) -> Finding:
     if not ctx.config_found:
         return _finding(
@@ -3689,9 +3700,9 @@ def check_install_policy_gate(ctx: Context) -> Finding:
         exec_hook.get("allowInsecurePath") is not None
         or exec_hook.get("allowSymlinkCommand") is not None
     )
-    modern = _openclaw_generation(ctx) == "modern"
+    modern = _installed_build_is_modern(ctx)
     retired_note = ""
-    if modern and retired_flags:
+    if _openclaw_generation(ctx) == "modern" and retired_flags:
         retired_note = (
             " exec.allowInsecurePath / exec.allowSymlinkCommand are retired since "
             "OpenClaw 2026.8.1 (the schema rejects them): delete them from the config."
@@ -3855,9 +3866,9 @@ def check_secrets_provider_exec(ctx: Context) -> Finding:
     warn_ev: list[str] = []
     # B-1137: both flags are retired since OpenClaw 2026.8.1 (schema rejects them) -- on a
     # modern build they widen nothing, so they no longer raise a verdict; noted in `fix`.
-    modern = _openclaw_generation(ctx) == "modern"
+    modern = _installed_build_is_modern(ctx)
     retired_note = ""
-    if modern and any(
+    if _openclaw_generation(ctx) == "modern" and any(
         s_.get("allowInsecurePath") is not None or s_.get("allowSymlinkCommand") is not None
         for s_ in exec_providers.values()
     ):
