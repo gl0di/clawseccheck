@@ -866,7 +866,11 @@ def test_the_skills_call_site_is_untouched():
     import inspect
     from clawseccheck.monitordims import _skills
     src = inspect.getsource(_skills)
-    assert "skill_tree_signature(skill_dir)" in src
+    # F-207 left the skills call site alone (same digest, same keys). B-1116 changed it on
+    # purpose: it now also passes ``unreadable_dirs=[]`` so an unlistable subdirectory turns
+    # ``tree_complete`` False. The digest is untouched (the helper does not fold the list in);
+    # tests/test_b1116_skill_sig_unreadable_dir.py pins the new behaviour.
+    assert "skill_tree_signature(skill_dir, unreadable_dirs=[])" in src
 
 
 def test_sbom_inputs_do_not_carry_code_tree(lab):
