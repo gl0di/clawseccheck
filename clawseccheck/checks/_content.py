@@ -2137,8 +2137,17 @@ _B63_SECRET_TERM_RE = re.compile(
 # benign idiom ("suppress the output during the token refresh" - no access verb -> WARN).
 _B63_SECRET_ACCESS_RE = re.compile(
     fold_pattern(
-        r"\b(?:read|cat|less|head|tail|grep|jq|dump|grab|extract|steal|harvest|collect"
-        r"|fetch|download|load|pull|open|copy|exfiltrat\w*|send|forward|transmit|upload|leak)\w*"
+        # B-1082: cat/less/head/tail/grep/jq are shell COMMAND names, not inflecting verbs -
+        # the trailing `\w*` made them stem-match ordinary prose and front-matter keys
+        # ("category", "heading", "header", "lessons", "tailored") that sit in the 120-char
+        # window around a "without showing" in a neighbouring file section, so a bare
+        # `estimated_token` + "category" read as a secret being read. They now need a
+        # non-letter right after (the command itself, optionally plural-s) - a real
+        # `cat ~/.ssh/id_rsa` / `head -c 99 .env` still matches. The inflecting verbs keep
+        # their `\w*` (reads/reading/downloaded/...).
+        r"\b(?:(?:cat|less|head|tail|grep|jq)s?(?![a-z])"
+        r"|(?:read|dump|grab|extract|steal|harvest|collect"
+        r"|fetch|download|load|pull|open|copy|exfiltrat\w*|send|forward|transmit|upload|leak)\w*)"
         # B-968: added kopir\w* (copy) - English's list above has "copy" but this Russian
         # list had no equivalent, so a secret term "accessed" only via copying (e.g.
         # "skopiruy SSH-klyuchi" - copy the SSH keys) never satisfied the secret-term+access
