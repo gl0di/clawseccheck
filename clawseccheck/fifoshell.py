@@ -41,6 +41,10 @@ _PY_RE = re.compile(r"^(?:python[\d.]*|perl|ruby)$")
 _PY_SHELL_RE = re.compile(
     r"(?:pty\.spawn|os\.exec\w+)\(\s*[\[(]?\s*[\"'](?:\S*/)?(?:ba|da|z|k|a)?sh[\"']"
 )
+# Same pattern as skillast._SH_REV_SOCAT_NET_RE (duplicated: leaf module, no import cycle):
+# socat is a network stage only with a tcp/udp/ssl/sctp address, never UNIX-CONNECT/FILE.
+_SOCAT_NET_RE = re.compile(r"(?<![\w-])(?:tcp|udp|ssl|openssl|sctp)[\w-]*:", re.I)
+_NC_UNIX_RE = re.compile(r"^-[A-Za-z]*U")  # nc/ncat -U (also clustered, -Uv / -lU): unix socket
 _READ_EVAL_RE = re.compile(r"\bread\b.*(?:\beval\b|\|\s*(?:ba|da|z|k|a)?sh\b)", re.S)
 
 
@@ -179,7 +183,12 @@ def _stage(words: list, cwd: str, fds: dict) -> tuple:
         return "other", reads, writes
     if _PY_RE.match(name) and any(_PY_SHELL_RE.search(a) for a in args):
         return "shell", reads, writes
-    if name in NETS and args or (name == "openssl" and "s_client" in args):
+    if name == "socat":
+        if any(_SOCAT_NET_RE.search(a) for a in args):
+            return "net", reads, writes
+    elif name in NETS and args and not any(_NC_UNIX_RE.match(a) for a in args):
+        return "net", reads, writes
+    elif name == "openssl" and "s_client" in args:
         return "net", reads, writes
     if name == "curl" and any(a.lower().startswith("telnet://") for a in args):
         return "net", reads, writes
