@@ -89,6 +89,7 @@ from ._shared import (
     _numeric_version,  # B396
     _RETIRED_STATE_BRIDGE_VERSION,  # C-686
     _openclaw_generation,
+    _SCHEMA_MODERN_MIN,
     _finding,
     _has_approval_gate,
     _hint,
@@ -3617,6 +3618,16 @@ def check_dependency_tree_hooks(ctx: Context) -> Finding:
 # carries none of the risk it would in a shell-run string (unlike B167's
 # plugins.entries.<name>.config.appServer.command reuse case, which IS shell-shaped).
 # Transplanting that detector here would be an ungrounded, FP-prone reuse; skipped.
+def _installed_build_is_modern(ctx) -> bool:
+    """True only when the INSTALLED OpenClaw is known and >= 2026.8.1 (B-1137).
+
+    Unlike `_openclaw_generation` this ignores `meta.lastTouchedVersion`: the stamp is
+    forgeable and survives a downgrade, so it must never clear a verdict.
+    """
+    installed = _numeric_version(getattr(ctx, "installed_dist_version", None))
+    return installed is not None and installed >= _SCHEMA_MODERN_MIN
+
+
 def check_install_policy_gate(ctx: Context) -> Finding:
     if not ctx.config_found:
         return _finding(
@@ -3647,8 +3658,31 @@ def check_install_policy_gate(ctx: Context) -> Finding:
             "check before any skill/plugin install or update proceeds.",
         )
 
+    # B-1137: `targets` (schema: min 1 entry of "skill"/"plugin"; absent = both) scopes
+    # which installs the policy covers. A list that does not name BOTH leaves one install
+    # kind with no policy, so it can never be a clean PASS (same posture as enabled=false).
+    targets = policy.get("targets")
+    narrowed = isinstance(targets, list) and bool(targets) and not (
+        "skill" in targets and "plugin" in targets
+    )
+
+    def _targets_warn() -> Finding:
+        return _finding(
+            "B174",
+            WARN,
+            "security.installPolicy is enabled but security.installPolicy.targets "
+            "covers only part of the install surface: skill or plugin installs "
+            "outside the listed targets run with no operator-owned install-time "
+            "policy gate.",
+            "Remove security.installPolicy.targets, or list both \"skill\" and "
+            "\"plugin\", so every install and update goes through the policy command.",
+            [f"targets={[str(t)[:40] for t in targets[:6]]}"],
+        )
+
     exec_hook = policy.get("exec")
     if not isinstance(exec_hook, dict):
+        if narrowed:
+            return _targets_warn()
         return _finding(
             "B174",
             PASS,
@@ -3659,8 +3693,22 @@ def check_install_policy_gate(ctx: Context) -> Finding:
             "command if you want installs to actually complete under the policy gate.",
         )
 
-    insecure_path = exec_hook.get("allowInsecurePath") is True
-    symlink_command = exec_hook.get("allowSymlinkCommand") is True
+    # B-1137: allowInsecurePath/allowSymlinkCommand were retired in OpenClaw 2026.8.1
+    # (schema rejects them), so on a modern build they widen nothing -- report honestly
+    # in `fix` (never `detail`: baseline.fingerprint hashes it) instead of FAIL/WARN.
+    retired_flags = (
+        exec_hook.get("allowInsecurePath") is not None
+        or exec_hook.get("allowSymlinkCommand") is not None
+    )
+    modern = _installed_build_is_modern(ctx)
+    retired_note = ""
+    if _openclaw_generation(ctx) == "modern" and retired_flags:
+        retired_note = (
+            " exec.allowInsecurePath / exec.allowSymlinkCommand are retired since "
+            "OpenClaw 2026.8.1 (the schema rejects them): delete them from the config."
+        )
+    insecure_path = (not modern) and exec_hook.get("allowInsecurePath") is True
+    symlink_command = (not modern) and exec_hook.get("allowSymlinkCommand") is True
     trusted_dirs = exec_hook.get("trustedDirs")
     has_trusted_dirs = isinstance(trusted_dirs, list) and any(
         isinstance(d, str) and d.strip() for d in trusted_dirs
@@ -3728,6 +3776,11 @@ def check_install_policy_gate(ctx: Context) -> Finding:
                 secret_names,
             )
 
+    if narrowed:
+        f = _targets_warn()
+        f.fix += retired_note
+        return f
+
     return _finding(
         "B174",
         PASS,
@@ -3736,7 +3789,7 @@ def check_install_policy_gate(ctx: Context) -> Finding:
         "forwarding detected (a bare allowSymlinkCommand does not itself bypass "
         "the resolved target's own permission/ownership checks).",
         "Keep the install-policy exec command's path owner-only and re-review it "
-        "whenever the policy changes.",
+        "whenever the policy changes." + retired_note,
     )
 
 
@@ -3811,9 +3864,21 @@ def check_secrets_provider_exec(ctx: Context) -> Finding:
 
     fail_ev: list[str] = []
     warn_ev: list[str] = []
+    # B-1137: both flags are retired since OpenClaw 2026.8.1 (schema rejects them) -- on a
+    # modern build they widen nothing, so they no longer raise a verdict; noted in `fix`.
+    modern = _installed_build_is_modern(ctx)
+    retired_note = ""
+    if _openclaw_generation(ctx) == "modern" and any(
+        s_.get("allowInsecurePath") is not None or s_.get("allowSymlinkCommand") is not None
+        for s_ in exec_providers.values()
+    ):
+        retired_note = (
+            " allowInsecurePath / allowSymlinkCommand are retired since OpenClaw "
+            "2026.8.1 (the schema rejects them): delete them from the config."
+        )
     for name, spec in exec_providers.items():
-        insecure_path = spec.get("allowInsecurePath") is True
-        symlink_command = spec.get("allowSymlinkCommand") is True
+        insecure_path = (not modern) and spec.get("allowInsecurePath") is True
+        symlink_command = (not modern) and spec.get("allowSymlinkCommand") is True
         trusted_dirs = spec.get("trustedDirs")
         has_trusted_dirs = isinstance(trusted_dirs, list) and any(
             isinstance(d, str) and d.strip() for d in trusted_dirs
@@ -3871,7 +3936,7 @@ def check_secrets_provider_exec(ctx: Context) -> Finding:
             "forwarding -- see evidence.",
             "Confirm every trustedDirs entry is non-writable by other users; avoid "
             "allowSymlinkCommand; forward only the specific env vars the exec command "
-            "actually needs.",
+            "actually needs." + retired_note,
             evidence=warn_ev[:6],
         )
     return _finding(
@@ -3881,7 +3946,7 @@ def check_secrets_provider_exec(ctx: Context) -> Finding:
         "source:\"exec\" with no unrestrained allowInsecurePath escape, "
         "allowSymlinkCommand, or secret-shaped passEnv forwarding detected.",
         "Keep exec-source secret provider commands owner-only and re-review "
-        "trustedDirs whenever the provider configuration changes.",
+        "trustedDirs whenever the provider configuration changes." + retired_note,
     )
 
 

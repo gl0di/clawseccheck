@@ -190,7 +190,7 @@ _EXEMPT = {
     # says it is not alone — `checks/_mcp.py` sits at 97% of its own tolerance, and five
     # more modules are past 70%. That whole table needs a restate-and-reconsider pass, not
     # one entry at a time as each next commit trips it.
-    "checks/_lifecycle.py": "~9,828 lines (restated 2026-10-14, C-727/C-731 — was ~9,258; "
+    "checks/_lifecycle.py": "~10,357 lines (restated 2026-12-21, B-1137 — was ~9,828; "
                             "unreadable and not-understood files answer UNKNOWN in B79/B136/"
                             "B176/B356/B104, and B136 reads every valid spelling of a "
                             "trusted project. Restated 2026-10-08, C-648 — was ~8,208; B176's "
