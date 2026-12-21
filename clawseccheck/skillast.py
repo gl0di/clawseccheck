@@ -20843,6 +20843,16 @@ def _sh_loop_cred_exfil_lines(source: str, masked: str) -> tuple:
         b = masked.find("\n", off)
         return a, (len(masked) if b == -1 else b)
 
+    # B-1027: the LOGICAL line around `off` -- `text` is the same-length
+    # continuation-joined form of `masked`, so a `\`-newline no longer ends the line
+    # and every offset still indexes `masked`/`header_blanked` identically.
+    def logical_span(off: int):
+        a = text.rfind("\n", 0, off) + 1
+        b = text.find("\n", off)
+        return a, (len(text) if b == -1 else b)
+
+    header_joined = _sh_loop_join_continuations(header_blanked)
+
     def outbound(line: str) -> bool:
         return bool(_SH_OUTBOUND_RE.search(line) or _sh_bare_nc_invocation(line))
 
@@ -21024,12 +21034,12 @@ def _sh_loop_cred_exfil_lines(source: str, masked: str) -> tuple:
         for rm in ref.finditer(text, bs, cut):
             if last_b is not None and rm.start() < last_b:
                 continue
-            a, b = line_span(rm.start())
+            a, b = logical_span(rm.start())
             last_b = b
             # B-936: header_blanked, not masked -- a one-line loop puts V's own
             # un-substituted word on this same physical line (the `for` header), and
             # `sub` below must reflect ONLY the substitution, never that header text.
-            raw = header_blanked[a:b]
+            raw = header_joined[a:b]
             if not outbound(raw):
                 continue
             # B-986 round 5 (P2): `param_refs`, not `ref.finditer`, decides what
@@ -21095,7 +21105,7 @@ def _sh_loop_cred_exfil_lines(source: str, masked: str) -> tuple:
                 all_incluster_token=(None if region_all_incluster_token else False),
                 operator_ref_spans=operator_spans,
             ):
-                direct_hits.add(line_of(rm.start()))
+                direct_hits.add(line_of(a))
 
     # 2. HOP: X=... $(cat "$V") ... inside V's body, V read_words-seeded -> X carries
     #    that taint positionally (one hop; nothing hops a second time from X).
