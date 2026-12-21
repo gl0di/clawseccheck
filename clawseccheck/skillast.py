@@ -31,6 +31,7 @@ from collections import namedtuple
 from urllib.parse import urlparse
 
 from . import curlargv as _curlargv
+from . import methodcalls as _methodcalls
 from . import shellwords as _shellwords
 from . import shippedexec as _shippedexec
 from .scanbudget import ScanBudgetExceeded
@@ -4860,7 +4861,7 @@ def _param_argv_call_sites(
     if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
         return None
     if fn not in getattr(tree, "body", []):
-        return None  # not a bare top-level function
+        return _methodcalls.method_call_sites(fn, param_name, tree, _MAX_WRAPPER_CALL_SITES)
     args = fn.args
     # B-655 (gap 1b): the blanket "fn takes *args/**kwargs -> bail" was sound for an
     # ORDINARY parameter (its position genuinely cannot be pinned down once a

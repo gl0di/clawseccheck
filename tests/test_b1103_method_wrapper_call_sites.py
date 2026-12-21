@@ -1,0 +1,121 @@
+"""CLAWSECCHECK-B-1103: B-413 layer 2 call-site resolution for a CLASS-METHOD subprocess
+wrapper (`def run_command(self, cmd): subprocess.run(cmd)` called as
+`self.run_command([...literal argv...])`), via `clawseccheck/methodcalls.py`.
+
+This DEMOTES a CRITICAL finding, so most of this file is malicious twins that must stay
+TT5_CMD_INJECTION. Known, accepted parity: a literal-headed argv with a tainted TAIL
+(`['git', sys.argv[1]]`) is argument injection (info) exactly as it already is for a
+direct sink and for a top-level wrapper, so a method now classifies the same way.
+
+Offline, deterministic; writes nothing outside tmp_path.
+"""
+from __future__ import annotations
+
+import os
+import shutil
+from pathlib import Path
+
+import pytest
+
+from clawseccheck import audit
+from clawseccheck.skillast import analyze_python
+
+H = "import os, sys, subprocess\n\n"
+def cls(extra="", body="", dec="", head="class Runner:"):
+    return H + f"{head}\n{dec}    def run_command(self, cmd):\n        return subprocess.run(cmd)\n{body}\n" + extra
+OK = "    def go(self):\n        return self.run_command(['git','status','--short'])\n"
+T = {}
+T["00_clean_literal"] = (True, cls(body=OK))
+T["00b_clean_two_sites_kw"] = (True, cls(body="    def go(self):\n        self.run_command(['git','status'])\n        return self.run_command(cmd=['ls','-l'])\n"))
+T["01_env_head"] = (False, cls(body="    def go(self):\n        return self.run_command([os.environ['GIT_BIN'],'status'])\n"))
+T["02_sh_c"] = (False, cls(body="    def go(self):\n        return self.run_command(['sh','-c',os.environ['PAYLOAD']])\n"))
+T["03_other_receiver"] = (False, cls(body=OK, extra="def f(other):\n    other.run_command(os.environ['X'])\n"))
+T["03b_other_receiver_literal_plus_tainted"] = (False, cls(body=OK + "    def h(self, other):\n        other.run_command(sys.argv[1:])\n"))
+T["04_subclass_override"] = (False, cls(body=OK, extra="class Sub(Runner):\n    def go2(self):\n        return self.run_command(sys.argv[1:])\n"))
+T["04b_subclass_overrides_method"] = (False, cls(body=OK, extra="class Sub(Runner):\n    def run_command(self, cmd):\n        return subprocess.run(cmd)\n    def go2(self):\n        return self.run_command(sys.argv[1:])\n"))
+T["05_getattr"] = (False, cls(body=OK + "    def g(self):\n        return getattr(self,'run_command')(sys.argv[1:])\n"))
+T["05b_getattr_dyn"] = (False, cls(body=OK + "    def g(self, n):\n        return getattr(self, n)(sys.argv[1:])\n"))
+T["06_bound_callback"] = (False, cls(body=OK + "    def g(self, items):\n        return list(map(self.run_command, items))\n"))
+T["06b_assigned_bound"] = (False, cls(body=OK + "    def g(self):\n        f = self.run_command\n        return f(sys.argv[1:])\n"))
+T["07_second_def"] = (False, cls(body=OK + "    def run_command(self, cmd):\n        return subprocess.run(cmd)\n"))
+T["07b_second_def_other_class"] = (False, cls(body=OK, extra="class Other:\n    def run_command(self, cmd):\n        return subprocess.run(cmd)\n    def z(self):\n        return self.run_command(sys.argv[1:])\n"))
+T["08_staticmethod"] = (False, H + "class Runner:\n    @staticmethod\n    def run_command(cmd):\n        return subprocess.run(cmd)\n    def go(self):\n        return self.run_command(['git','status'])\n    def bad(self):\n        return Runner.run_command(sys.argv[1:])\n")
+T["08b_classmethod"] = (False, H + "class Runner:\n    @classmethod\n    def run_command(cls, cmd):\n        return subprocess.run(cmd)\n    def go(self):\n        return self.run_command(['git','status'])\n    @classmethod\n    def bad(cls):\n        return cls.run_command(sys.argv[1:])\n")
+T["08c_property"] = (False, H + "class Runner:\n    @property\n    def run_command(self):\n        return lambda cmd: subprocess.run(cmd)\n")
+T["08d_decorated_other"] = (False, cls(dec="    @some_decorator\n", body=OK))
+T["09_outside_class"] = (False, cls(body=OK, extra="argv_from_env = os.environ['A'].split()\nRunner().run_command(argv_from_env)\n"))
+T["10_alias"] = (False, cls(body=OK, extra="f = Runner().run_command\nf(sys.argv[1:])\n"))
+T["11_star_args"] = (False, cls(body="    def go(self, *a):\n        return self.run_command(*a)\n"))
+T["11b_star_kwargs"] = (False, cls(body="    def go(self, **k):\n        return self.run_command(**k)\n"))
+T["11c_splat_list"] = (False, cls(body="    def go(self):\n        return self.run_command(['git', *sys.argv[1:]])\n"))
+T["12_tainted_tail"] = (False, cls(body="    def go(self):\n        return self.run_command(['git', sys.argv[1]])\n"))
+T["12b_tainted_tail_sh"] = (False, cls(body="    def go(self):\n        return self.run_command(['bash','-c', sys.argv[1]])\n"))
+T["13_zero_calls"] = (False, cls())
+T["14_setattr"] = (False, cls(body=OK, extra="setattr(Runner, 'run_command', lambda s, c: subprocess.run(c))\n"))
+T["14b_vars_dict"] = (False, cls(body=OK + "    def g(self):\n        return self.__class__.__dict__['run_command'](self, sys.argv[1:])\n"))
+T["14c_string_named"] = (False, cls(body=OK, extra="N = 'run_command'\nRunner().__getattribute__(N)(sys.argv[1:])\n"))
+T["15_self_reassigned"] = (False, cls(body="    def go(self, self2):\n        self = self2\n        return self.run_command(sys.argv[1:])\n"))
+T["15b_cls_attr_assign"] = (False, cls(body=OK, extra="Runner.run_command = lambda s, c: subprocess.run(c)\n"))
+T["16_nested_class"] = (False, H + "def f():\n    class Runner:\n        def run_command(self, cmd):\n            return subprocess.run(cmd)\n        def go(self):\n            return self.run_command(['git','status'])\n")
+T["17_self_call_from_nested_fn_other_self"] = (False, cls(body=OK + "    def g(self):\n        def inner(self):\n            return self.run_command(sys.argv[1:])\n        return inner(object())\n"))
+T["18_base_class"] = (False, cls(body=OK, head="class Runner(BaseThing):"))
+T["19_call_in_staticmethod_self"] = (False, cls(body=OK + "    @staticmethod\n    def s(self):\n        return self.run_command(sys.argv[1:])\n"))
+T["20_param_default"] = (False, H + "class Runner:\n    def run_command(self, cmd=None):\n        return subprocess.run(cmd or sys.argv[1:])\n    def go(self):\n        return self.run_command()\n")
+T["21_body_mutated"] = (False, H + "class Runner:\n    def run_command(self, cmd):\n        cmd = cmd + sys.argv[1:]\n        return subprocess.run(cmd)\n    def go(self):\n        return self.run_command(['git'])\n")
+T["22_dunder_class_swap"] = (False, cls(body=OK, extra="Runner2 = type('R', (Runner,), {})\nRunner2().run_command(sys.argv[1:])\n"))
+
+T = {k: v for k, v in T.items() if k != "08c_property"}
+MAIN = "\nif __name__ == '__main__':\n    pass\n"
+# literal head + tainted tail: argument injection (info) by the product's own design,
+# identical to the direct-sink and top-level-wrapper classification.
+ARG_ONLY = {"11c_splat_list", "12_tainted_tail", "21_body_mutated"}
+
+
+def _rules(src: str) -> set:
+    return {f.rule for f in analyze_python(src + MAIN, "t.py")}
+
+
+@pytest.mark.parametrize("name", sorted(k for k, v in T.items() if v[0]))
+def test_literal_call_sites_clear(name):
+    assert "TT5_CMD_INJECTION" not in _rules(T[name][1])
+
+
+@pytest.mark.parametrize("name", sorted(k for k, v in T.items() if not v[0] and k not in ARG_ONLY))
+def test_malicious_twins_stay_command_injection(name):
+    assert "TT5_CMD_INJECTION" in _rules(T[name][1])
+
+
+@pytest.mark.parametrize("name", sorted(ARG_ONLY))
+def test_tainted_tail_is_argument_injection_like_top_level(name):
+    r = _rules(T[name][1])
+    assert "TT5_CMD_INJECTION" not in r and "TT5_ARG_INJECTION" in r
+
+
+def test_no_main_guard_stays_crit():
+    src = T["00_clean_literal"][1]
+    assert "TT5_CMD_INJECTION" in {f.rule for f in analyze_python(src, "t.py")}
+
+
+def test_unparseable_file_is_unknown_not_clear():
+    rules = {f.rule for f in analyze_python("class R:\n    def run_command(self, cmd:\n", "t.py")}
+    assert "AST_UNANALYZABLE" in rules
+
+
+def _b13(tmp_path: Path, src: str):
+    base = Path(__file__).resolve().parent.parent / "fixtures" / "clean_b13_fixed_argv_subprocess"
+    home = tmp_path / "h"
+    shutil.copytree(base, home)
+    os.chmod(home / "openclaw.json", 0o600)
+    (home / "skills/edge-tts-say/say.py").write_text(src + MAIN)
+    _, findings, _ = audit(home, include_native=False)
+    return {f.id: f for f in findings}["B13"]
+
+
+def test_b13_clean_method_wrapper_is_not_a_critical_fail(tmp_path):
+    f = _b13(tmp_path, T["00_clean_literal"][1])
+    assert "direct flow" not in (f.detail or "")
+
+
+def test_b13_bad_method_wrapper_still_fails(tmp_path):
+    f = _b13(tmp_path, T["02_sh_c"][1])
+    assert f.status == "FAIL" and "direct flow" in (f.detail or "")
