@@ -2287,6 +2287,149 @@ _VET_MCP_UNPINNED_PKG_RE = re.compile(
     re.I,
 )
 
+# B-1090: which args of a package-runner command are package specs. Fail CLOSED: an
+# unrecognised flag or subcommand must never make a genuine unpinned package vanish.
+# Flags that take a separate value (the value is NOT a package).
+_VET_MCP_VALUE_FLAGS = frozenset({
+    "-c", "--call", "--registry", "--cache", "--node-arg", "--userconfig", "--prefix",
+    "--shell", "-w", "--workspace", "--workspaces", "-C", "--dir", "--python",
+    "--index", "--index-url", "--default-index", "--extra-index-url", "--env-file",
+    "--directory", "--project", "--config-file", "--constraints", "--overrides",
+})
+# -p/--package names the package for npx, bunx, npm exec, pnpm dlx; for uvx -p is --python.
+_VET_MCP_PKG_FLAGS = frozenset({"-p", "--package"})
+# uvx --with/-w X: X is an extra package to install (judged); the positional is still the tool.
+_VET_MCP_EXTRA_PKG_FLAGS = frozenset({"--with"})
+# Known value-less flags (consume nothing).
+_VET_MCP_BOOL_FLAGS = frozenset({
+    "-y", "--yes", "--no", "-n", "-q", "--quiet", "--ignore-existing", "--no-install",
+    "--verbose", "--silent", "--no-progress", "--no-cache", "--prefer-offline",
+    "--offline", "--force", "-f", "--no-color", "--isolated", "--no-config",
+})
+_VET_MCP_SUBCMD_RUN = frozenset({"exec", "x", "dlx"})
+_VET_MCP_SUBCMD_INSTALL = frozenset({
+    "install", "i", "add", "ci", "install-test", "it", "isntall"})
+# Subcommands that may resolve/fetch a registry package: every positional is a package.
+_VET_MCP_SUBCMD_FETCH = frozenset({
+    "update", "up", "link", "rebuild", "outdated", "view", "v", "info", "show", "pack",
+    "cache", "dedupe", "prune", "audit",
+})
+_VET_MCP_SUBCMD_CREATE = frozenset({"create", "init", "innit"})
+# Subcommands known to run no downloaded package; anything else is judged (fail closed).
+_VET_MCP_SUBCMD_NOEXEC = frozenset({
+    "run", "run-script", "start", "test", "t", "stop", "restart", "build", "ls", "list",
+    "ll", "la", "version", "whoami", "login", "logout", "config", "set", "get", "doctor",
+    "help",
+})
+
+
+def _vet_mcp_flag_kind(flag, runner):
+    """Classify a flag: pkg / from / extra / value, or None when unrecognised."""
+    if runner == "uvx":
+        if flag == "--from":
+            return "from"
+        if flag in ("--with", "-w"):
+            return "extra"
+        if flag == "-p" or flag in _VET_MCP_VALUE_FLAGS:
+            return "value"
+        return None
+    if flag in _VET_MCP_PKG_FLAGS:
+        return "pkg"
+    if flag in _VET_MCP_VALUE_FLAGS:
+        return "value"
+    return None
+
+
+def _vet_mcp_scan_runner(args, *, install=False, runner="npx"):
+    """Scan runner args; return package specs (server args are skipped)."""
+    specs = []
+    named = False
+    i = 0
+    n = len(args)
+    while i < n:
+        a = args[i]
+        if a == "--":
+            if install:
+                i += 1
+                continue
+            # end of runner flags: the next token is the spec (unless -p/--from named it)
+            if not named and i + 1 < n:
+                specs.append(args[i + 1])
+            break
+        if a.startswith("-") and a != "-":
+            if "=" in a:
+                flag, _, val = a.partition("=")
+                kind = _vet_mcp_flag_kind(flag, runner)
+                if kind in ("pkg", "from"):
+                    specs.append(val)
+                    named = True
+                elif kind == "extra":
+                    specs.append(val)
+                i += 1
+                continue
+            kind = _vet_mcp_flag_kind(a, runner)
+            if kind is None and a in _VET_MCP_BOOL_FLAGS:
+                pass
+            elif kind is None:
+                # unknown flag: boolean or valued? the next token is a candidate too
+                nxt = args[i + 1] if i + 1 < n else ""
+                if nxt and not nxt.startswith("-") and not install:
+                    specs.append(nxt)
+                    i += 1
+            elif kind in ("pkg", "from", "extra"):
+                if i + 1 < n:
+                    specs.append(args[i + 1])
+                    named = named or kind != "extra"
+                i += 1
+            else:  # known value flag
+                i += 1
+            i += 1
+            continue
+        if install:
+            specs.append(a)
+            i += 1
+            continue
+        if not named:
+            specs.append(a)
+        # else: -p/--from already named the package; this positional is the binary
+        break
+    return specs
+
+
+def _vet_mcp_package_specs(cmd_base, args_strs):
+    """Return only the package spec(s) a runner command would fetch (B-1090)."""
+    args = [str(a) for a in args_strs]
+    if cmd_base in ("npm", "pnpm"):
+        i = 0
+        unknown_flag = False
+        while i < len(args):
+            a = args[i]
+            if a.startswith("-") and a != "--":
+                if "=" not in a:
+                    if a in _VET_MCP_VALUE_FLAGS:
+                        i += 1
+                    elif a not in _VET_MCP_BOOL_FLAGS:
+                        unknown_flag = True
+                i += 1
+                continue
+            break
+        if i >= len(args):
+            return []
+        sub, rest = args[i], args[i + 1:]
+        if sub in _VET_MCP_SUBCMD_NOEXEC and not unknown_flag:
+            return []
+        if sub in _VET_MCP_SUBCMD_RUN or sub in _VET_MCP_SUBCMD_CREATE:
+            return _vet_mcp_scan_runner(rest, runner=cmd_base)
+        if sub in _VET_MCP_SUBCMD_INSTALL or sub in _VET_MCP_SUBCMD_FETCH:
+            return _vet_mcp_scan_runner(rest, install=True, runner=cmd_base)
+        if sub in _VET_MCP_SUBCMD_NOEXEC:
+            # an unknown flag before the subcommand may have swallowed the real one
+            return [a for a in args if not a.startswith("-")]
+        # unrecognised subcommand: judge every positional (fail closed)
+        return [a for a in args if not a.startswith("-")]
+    return _vet_mcp_scan_runner(args, runner=cmd_base)
+
+
 
 # Broad oauth scopes that signal wide permissions.
 #
@@ -3230,7 +3373,7 @@ def _vet_mcp_server(name: str, spec: dict) -> tuple[list[str], list[str]]:
     # ---- Install vector: package runner with unpinned spec ----
     if cmd_base in _VET_MCP_RUNNER_CMDS:
         # Look at non-flag args for a package spec that has no pinned version.
-        pkg_args = [a for a in args_strs if not a.startswith("-")]
+        pkg_args = _vet_mcp_package_specs(cmd_base, args_strs)
         for arg in pkg_args:
             if _VET_MCP_UNPINNED_PKG_RE.search(arg):
                 suspicious.append(
