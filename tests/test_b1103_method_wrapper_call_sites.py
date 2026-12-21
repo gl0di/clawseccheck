@@ -68,7 +68,7 @@ T = {k: v for k, v in T.items() if k != "08c_property"}
 MAIN = "\nif __name__ == '__main__':\n    pass\n"
 # literal head + tainted tail: argument injection (info) by the product's own design,
 # identical to the direct-sink and top-level-wrapper classification.
-ARG_ONLY = {"11c_splat_list", "12_tainted_tail", "21_body_mutated"}
+ARG_ONLY = {"11c_splat_list", "12_tainted_tail"}
 
 
 def _rules(src: str) -> set:
@@ -119,3 +119,76 @@ def test_b13_clean_method_wrapper_is_not_a_critical_fail(tmp_path):
 def test_b13_bad_method_wrapper_still_fails(tmp_path):
     f = _b13(tmp_path, T["02_sh_c"][1])
     assert f.status == "FAIL" and "direct flow" in (f.detail or "")
+
+
+# --- C-135 round: body mutation, sink options, dynamic names, guard operator ------------
+def _m(body: str, go: str, sig: str = "cmd", sink: str = "cmd") -> str:
+    return (
+        "import os, sys, subprocess, pkgutil, inspect, pydoc\n\nclass Runner:\n"
+        f"    def run_command(self, {sig}):\n{body}        return subprocess.run({sink})\n"
+        f"    def go(self):\n        return {go}\n"
+    )
+
+
+MUT = {
+    "append": ("        cmd.append(os.environ['X'])\n", "self.run_command(['sh','-c'])"),
+    "iadd": ("        cmd += sys.argv[1:]\n", "self.run_command(['sh','-c'])"),
+    "extend": ("        cmd.extend(sys.argv[1:])\n", "self.run_command(['bash','-c'])"),
+    "insert": ("        cmd.insert(0, os.environ['X'])\n", "self.run_command(['ls'])"),
+    "prepend": ("        cmd = [os.environ['X']] + cmd\n", "self.run_command(['ls'])"),
+    "append_c_then_env": (
+        "        cmd.append('-c')\n        cmd.append(os.environ['X'])\n", "self.run_command(['sh'])"),
+    "python_c": (
+        "        cmd.append(sys.stdin.read())\n", "self.run_command(['python3','-c'])"),
+    "slice_assign": ("        cmd[1:] = sys.argv[1:]\n", "self.run_command(['sh','-c'])"),
+    "subscript0": ("        cmd[0] = os.environ['X']\n", "self.run_command(['ls'])"),
+    "alias_mut": ("        c = cmd\n        c.append(os.environ['X'])\n", "self.run_command(['sh','-c'])"),
+    "mut_callee": ("        sys.argv.extend(cmd)\n        helper(cmd)\n", "self.run_command(['sh','-c'])"),
+}
+
+
+@pytest.mark.parametrize("name", sorted(MUT))
+def test_body_mutating_the_parameter_stays_crit(name):
+    body, go = MUT[name]
+    assert "TT5_CMD_INJECTION" in _rules(_m(body, go))
+
+
+@pytest.mark.parametrize("kw", [
+    "executable=exe", "env=env", "shell=sh", "preexec_fn=exe", "pass_fds=exe",
+])
+def test_non_literal_sink_option_stays_crit(kw):
+    src = (
+        "import os, subprocess\n\nclass Runner:\n"
+        f"    def run_command(self, cmd, exe=None, env=None, sh=False):\n"
+        f"        return subprocess.run(cmd, {kw})\n"
+        "    def go(self):\n        return self.run_command(['git','fetch'], os.environ['X'])\n"
+    )
+    assert "TT5_CMD_INJECTION" in _rules(src)
+
+
+def test_cwd_parameter_still_demotes():
+    src = (
+        "import subprocess\n\nclass Runner:\n"
+        "    def run_command(self, cmd, cwd=None):\n"
+        "        return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)\n"
+        "    def go(self):\n        return self.run_command(['git','status'], cwd='.')\n"
+    )
+    assert "TT5_CMD_INJECTION" not in _rules(src)
+
+
+@pytest.mark.parametrize("lookup", [
+    "pkgutil.resolve_name('__main__:Runner.run_' + 'command')",
+    "inspect.classify_class_attrs(Runner)",
+    "pydoc.locate('__main__.Runner.run_' + 'command')",
+])
+def test_dynamic_lookup_names_stay_crit(lookup):
+    src = _m("", "self.run_command(['git','status'])") + f"\nx = {lookup}\n"
+    assert "TT5_CMD_INJECTION" in _rules(src)
+
+
+def test_main_guard_with_not_equal_does_not_count():
+    src = _m("", "self.run_command(['git','status'])")
+    ne = src + "\nif __name__ != '__main__':\n    pass\n"
+    assert "TT5_CMD_INJECTION" in {f.rule for f in analyze_python(ne, "t.py")}
+    eq = src + "\nif '__main__' == __name__:\n    pass\n"
+    assert "TT5_CMD_INJECTION" not in {f.rule for f in analyze_python(eq, "t.py")}

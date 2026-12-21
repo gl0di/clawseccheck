@@ -22,10 +22,20 @@ same plain class" returns None:
     enclosing scope is that method (no lambda/nested def), and the parameter is never
     rebound there. A call on another receiver, a bound-method value (`map(self.m, xs)`,
     `f = self.m`), a store (`self.m = ...`), `Runner().m(...)` all bail;
-  * the file holds no dynamic attribute machinery (getattr/setattr/vars/type/eval/exec/
-    `__dict__`/...) that could reach the method by a computed name;
-  * the file is a script (has an `if __name__ == "__main__":` guard), because a call from
-    ANOTHER file cannot be seen by a per-file walk; zero call sites stay crit;
+  * the file holds none of a CLOSED list of dynamic-attribute names (getattr/setattr/vars/
+    type/eval/exec/`__dict__`/resolve_name/getmembers/locate/import_module/...) that
+    could reach the method by a computed name. The list is best-effort, not exhaustive;
+  * the method body only READS the wrapped parameter (passes it to a subprocess sink, indexes
+    it, joins/measures it). Any rebinding, augmented assignment, subscript store, mutating
+    method (append/extend/insert/...), alias, or hand-off to another callee keeps it crit,
+    since a call site proves the argv only at ENTRY, not at the sink;
+  * every subprocess sink in the body passes only literal `executable=`/`env=`/`shell=`/
+    `preexec_fn=`/`pass_fds=`/`args=` (shell only None/False), no `**` and no extra
+    positional (cwd= may be any value);
+  * the file has an `if __name__ == "__main__":` guard. This is only a heuristic for a
+    script-shaped file. It does NOT prevent a call from another file: an importer can still
+    call the method, and a per-file walk cannot see that. This is the same limit top-level
+    wrappers already have, not a mitigation of it. Zero call sites stay crit;
   * no call site uses `*`/`**` unpacking, or relies on the parameter's default.
 
 Stdlib only, never executes anything.
@@ -39,13 +49,77 @@ _DYNAMIC_NAMES = frozenset({
     "globals", "locals", "__import__", "getmembers", "getattr_static", "methodcaller",
     "attrgetter", "__getattr__", "__getattribute__", "__setattr__", "__dict__",
     "__init_subclass__", "__set_name__", "__class_getitem__",
+    "resolve_name", "classify_class_attrs", "getmembers_static", "locate", "import_module",
+    "import_string",
 })
+_SINKS = frozenset({
+    "run", "call", "check_call", "check_output", "Popen", "getoutput", "getstatusoutput",
+})
+_READ_CALLS = frozenset({"len", "list", "tuple", "str", "repr", "print", "join", "format"})
+_READ_ATTRS = frozenset({"copy", "index", "count"})
+_STRICT_KW = frozenset({"executable", "env", "shell", "preexec_fn", "pass_fds", "args"})
+
+
+def _fname(call: ast.Call):
+    f = call.func
+    return f.attr if isinstance(f, ast.Attribute) else f.id if isinstance(f, ast.Name) else None
+
+
+def _is_sink(n: ast.AST) -> bool:
+    return isinstance(n, ast.Call) and _fname(n) in _SINKS
+
+
+def _body_only_reads(fn: ast.AST, param: str) -> bool:
+    """True iff `param` is only read in `fn` and no sink call passes an unproven option."""
+    parent: dict = {}
+    for p in ast.walk(fn):
+        for c in ast.iter_child_nodes(p):
+            parent[c] = p
+    for n in ast.walk(fn):
+        if _is_sink(n):
+            if len(n.args) > 1 or any(isinstance(a, ast.Starred) for a in n.args):
+                return False
+            for k in n.keywords:
+                if k.arg is None:
+                    return False
+                if k.arg == "args":
+                    fine = isinstance(k.value, ast.Name) and k.value.id == param
+                else:
+                    fine = isinstance(k.value, ast.Constant) and k.value.value in (None, False)
+                if k.arg in _STRICT_KW and not fine:
+                    return False
+        if not (isinstance(n, ast.Name) and n.id == param):
+            continue
+        if not isinstance(n.ctx, ast.Load):
+            return False
+        p = parent.get(n)
+        if isinstance(p, ast.keyword):
+            p = parent.get(p)
+            ok = _is_sink(p)
+        elif isinstance(p, ast.Call):
+            ok = n in p.args and (_is_sink(p) or _fname(p) in _READ_CALLS)
+        elif isinstance(p, ast.Attribute):
+            ok = p.attr in _READ_ATTRS and isinstance(parent.get(p), ast.Call)
+        elif isinstance(p, ast.Subscript):
+            ok = p.value is n and isinstance(p.ctx, ast.Load)
+        else:
+            ok = isinstance(p, (ast.Compare, ast.BoolOp, ast.UnaryOp, ast.BinOp,
+                                ast.FormattedValue, ast.If, ast.IfExp, ast.comprehension,
+                                ast.For, ast.While, ast.Assert, ast.Expr))
+            if isinstance(p, (ast.comprehension, ast.For)) and p.iter is not n:
+                ok = False
+        if not ok:
+            return False
+    return True
 _SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)
 
 
 def _has_main_guard(tree: ast.AST) -> bool:
     for n in getattr(tree, "body", []):
-        if isinstance(n, ast.If) and isinstance(n.test, ast.Compare):
+        if (
+            isinstance(n, ast.If) and isinstance(n.test, ast.Compare)
+            and len(n.test.ops) == 1 and isinstance(n.test.ops[0], ast.Eq)
+        ):
             t = n.test
             names = [t.left, *t.comparators]
             if any(isinstance(x, ast.Name) and x.id == "__name__" for x in names) and any(
@@ -80,7 +154,7 @@ def method_call_sites(fn: ast.AST, param_name: str, tree: ast.AST, max_sites: in
         return None
     positional = [x.arg for x in (*a.posonlyargs, *a.args)]
     kwonly = {x.arg for x in a.kwonlyargs}
-    if not positional or param_name == positional[0]:
+    if not positional or param_name == positional[0] or not _body_only_reads(fn, param_name):
         return None
     pos_index = positional.index(param_name) - 1 if param_name in positional else None
     if pos_index is None and param_name not in kwonly:
