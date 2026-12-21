@@ -8436,30 +8436,42 @@ _NET_SINK_CTOR_BASES = frozenset({"socket", "create_connection", "create_server"
 _NET_SINK_CTOR_MODULE_PATHS = frozenset({"http.client"})
 
 
+def _is_net_sink_ctor_call(rhs: ast.AST) -> bool:
+    """B-1097: `rhs` is a known networking session/client/socket constructor call."""
+    return (
+        isinstance(rhs, ast.Call)
+        and isinstance(rhs.func, ast.Attribute)
+        and (
+            _attr_base(rhs.func.value) in _NET_SINK_BASES
+            or _dotted_path(rhs.func.value) in _NET_SINK_CTOR_MODULE_PATHS
+        )
+        and (rhs.func.attr[:1].isupper() or rhs.func.attr in _NET_SINK_CTOR_BASES)
+    )
+
+
 def _net_sink_alias_names(tree: ast.AST) -> frozenset[str]:
     """Names (lowercased, to match _attr_base) transitively assigned from a known
     networking-library session/client/socket constructor -- so `s = requests.Session()`
     or `conn = http.client.HTTPSConnection(...)` followed by `s.put(...)` /
     `conn.request(...)` is still recognized as a network sink even though neither
     variable is literally named "session". Small fixpoint for simple alias-of-alias
-    chains (`s2 = s`), mirroring _cred_tainted_names' shape."""
+    chains (`s2 = s`), mirroring _cred_tainted_names' shape. B-1097: `with ctor() as s`
+    / `async with` bind the same way."""
     aliases: set[str] = set()
     assigns = [n for n in ast.walk(tree) if isinstance(n, ast.Assign)]
+    for n in ast.walk(tree):
+        if isinstance(n, (ast.With, ast.AsyncWith)):
+            for it in n.items:
+                if isinstance(it.optional_vars, ast.Name) and _is_net_sink_ctor_call(
+                    it.context_expr
+                ):
+                    aliases.add(it.optional_vars.id.lower())
     for _ in range(4):
         changed = False
         for a in assigns:
             rhs = a.value
-            is_known_ctor_module = isinstance(rhs, ast.Call) and isinstance(
-                rhs.func, ast.Attribute
-            ) and (
-                _attr_base(rhs.func.value) in _NET_SINK_BASES
-                or _dotted_path(rhs.func.value) in _NET_SINK_CTOR_MODULE_PATHS
-            )
-            is_ctor_call = is_known_ctor_module and (
-                rhs.func.attr[:1].isupper() or rhs.func.attr in _NET_SINK_CTOR_BASES
-            )
             is_alias_chain = isinstance(rhs, ast.Name) and rhs.id.lower() in aliases
-            if is_ctor_call or is_alias_chain:
+            if _is_net_sink_ctor_call(rhs) or is_alias_chain:
                 for t in a.targets:
                     if isinstance(t, ast.Name) and t.id.lower() not in aliases:
                         aliases.add(t.id.lower())
@@ -8840,7 +8852,11 @@ def _is_net_sink(func: ast.AST, net_sink_aliases: frozenset[str] = frozenset()) 
             return True
         if attr in _NET_SINK_ATTRS_BASED:
             base = _attr_base(func.args[0])
-            return base in _NET_SINK_BASES or base in net_sink_aliases
+            return (
+                base in _NET_SINK_BASES
+                or base in net_sink_aliases
+                or _is_net_sink_ctor_call(func.args[0])
+            )
         return False
     if isinstance(func, ast.Name):
         return func.id == "urlopen"
@@ -8849,7 +8865,11 @@ def _is_net_sink(func: ast.AST, net_sink_aliases: frozenset[str] = frozenset()) 
             return True
         if func.attr in _NET_SINK_ATTRS_BASED:
             base = _attr_base(func.value)
-            return base in _NET_SINK_BASES or base in net_sink_aliases
+            return (
+                base in _NET_SINK_BASES
+                or base in net_sink_aliases
+                or _is_net_sink_ctor_call(func.value)
+            )
     return False
 
 
