@@ -29,9 +29,13 @@ same plain class" returns None:
     it, joins/measures it). Any rebinding, augmented assignment, subscript store, mutating
     method (append/extend/insert/...), alias, or hand-off to another callee keeps it crit,
     since a call site proves the argv only at ENTRY, not at the sink;
-  * every subprocess sink in the body passes only literal `executable=`/`env=`/`shell=`/
-    `preexec_fn=`/`pass_fds=`/`args=` (shell only None/False), no `**` and no extra
-    positional (cwd= may be any value);
+  * every subprocess sink in the body passes `executable=`/`env=`/`shell=`/`preexec_fn=`/
+    `pass_fds=`/`input=`/`stdin=`/`cwd=` only as a literal, or as a plain parameter of the
+    method whose EVERY call-site argument (or default, when a site omits it) is a literal
+    (shell only None/False). A non-literal `cwd=` is the one exception: it is accepted only
+    when every call site's argv head is a bare program name or `sys.executable`, since cwd
+    can only choose WHICH program runs for a path-like head (`./tool`); `args=` only the wrapped parameter; no `**`, no extra
+    positional;
   * the file has an `if __name__ == "__main__":` guard. This is only a heuristic for a
     script-shaped file. It does NOT prevent a call from another file: an importer can still
     call the method, and a per-file walk cannot see that. This is the same limit top-level
@@ -57,7 +61,9 @@ _SINKS = frozenset({
 })
 _READ_CALLS = frozenset({"len", "list", "tuple", "str", "repr", "print", "join", "format"})
 _READ_ATTRS = frozenset({"copy", "index", "count"})
-_STRICT_KW = frozenset({"executable", "env", "shell", "preexec_fn", "pass_fds", "args"})
+_STRICT_KW = frozenset({
+    "executable", "env", "shell", "preexec_fn", "pass_fds", "args", "input", "stdin", "cwd",
+})
 
 
 def _fname(call: ast.Call):
@@ -69,29 +75,59 @@ def _is_sink(n: ast.AST) -> bool:
     return isinstance(n, ast.Call) and _fname(n) in _SINKS
 
 
-def _body_only_reads(fn: ast.AST, param: str) -> bool:
-    """True iff `param` is only read in `fn` and no sink call passes an unproven option."""
+def _lit(v: ast.AST) -> bool:
+    return isinstance(v, ast.Constant) or (
+        isinstance(v, ast.Attribute) and isinstance(v.value, ast.Name)
+        and v.value.id == "subprocess" and v.attr in ("PIPE", "DEVNULL", "STDOUT")
+    )
+
+
+def _direct_test(parent: dict, n: ast.AST) -> bool:
+    """True iff `n` (through BoolOp/not) is directly the test of an if/while/assert."""
+    q = n
+    while isinstance(parent.get(q), (ast.BoolOp, ast.UnaryOp)):
+        q = parent[q]
+    p = parent.get(q)
+    return isinstance(p, (ast.If, ast.While, ast.Assert, ast.IfExp)) and p.test is q
+
+
+def _body_only_reads(fn: ast.AST, param: str):
+    """None unless `param` is only READ in `fn` and every sink option is proven. On success
+    returns {option parameter name: keyword} that call sites must bind to a literal."""
     parent: dict = {}
     for p in ast.walk(fn):
         for c in ast.iter_child_nodes(p):
             parent[c] = p
+    params = {x.arg for x in (*fn.args.posonlyargs, *fn.args.args, *fn.args.kwonlyargs)}
+    stored = {n.id for n in ast.walk(fn) if isinstance(n, ast.Name) and not isinstance(n.ctx, ast.Load)}
+    opts: dict = {}
     for n in ast.walk(fn):
         if _is_sink(n):
             if len(n.args) > 1 or any(isinstance(a, ast.Starred) for a in n.args):
-                return False
+                return None
             for k in n.keywords:
                 if k.arg is None:
-                    return False
+                    return None
                 if k.arg == "args":
                     fine = isinstance(k.value, ast.Name) and k.value.id == param
+                elif k.arg not in _STRICT_KW:
+                    continue
+                elif k.arg == "cwd" and not _lit(k.value):
+                    opts[None] = "cwd"  # call sites must then name a bare program (see below)
+                    fine = True
+                elif isinstance(k.value, ast.Name) and k.value.id in params - {param}:
+                    fine = k.value.id not in stored
+                    opts[k.value.id] = k.arg
                 else:
-                    fine = isinstance(k.value, ast.Constant) and k.value.value in (None, False)
-                if k.arg in _STRICT_KW and not fine:
-                    return False
+                    fine = _lit(k.value) and (
+                        k.arg != "shell" or k.value.value in (None, False)
+                    )
+                if not fine:
+                    return None
         if not (isinstance(n, ast.Name) and n.id == param):
             continue
         if not isinstance(n.ctx, ast.Load):
-            return False
+            return None
         p = parent.get(n)
         if isinstance(p, ast.keyword):
             p = parent.get(p)
@@ -102,15 +138,18 @@ def _body_only_reads(fn: ast.AST, param: str) -> bool:
             ok = p.attr in _READ_ATTRS and isinstance(parent.get(p), ast.Call)
         elif isinstance(p, ast.Subscript):
             ok = p.value is n and isinstance(p.ctx, ast.Load)
+        elif isinstance(p, (ast.BoolOp, ast.UnaryOp, ast.IfExp)):
+            ok = _direct_test(parent, n)
+        elif isinstance(p, (ast.comprehension, ast.For)):
+            ok = p.iter is n
         else:
-            ok = isinstance(p, (ast.Compare, ast.BoolOp, ast.UnaryOp, ast.BinOp,
-                                ast.FormattedValue, ast.If, ast.IfExp, ast.comprehension,
-                                ast.For, ast.While, ast.Assert, ast.Expr))
-            if isinstance(p, (ast.comprehension, ast.For)) and p.iter is not n:
-                ok = False
+            ok = isinstance(p, (ast.Compare, ast.BinOp, ast.FormattedValue, ast.If,
+                                ast.While, ast.Assert, ast.Expr))
         if not ok:
-            return False
-    return True
+            return None
+    return opts
+
+
 _SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)
 
 
@@ -154,7 +193,8 @@ def method_call_sites(fn: ast.AST, param_name: str, tree: ast.AST, max_sites: in
         return None
     positional = [x.arg for x in (*a.posonlyargs, *a.args)]
     kwonly = {x.arg for x in a.kwonlyargs}
-    if not positional or param_name == positional[0] or not _body_only_reads(fn, param_name):
+    opts = _body_only_reads(fn, param_name) if positional else None
+    if opts is None or param_name == positional[0]:
         return None
     pos_index = positional.index(param_name) - 1 if param_name in positional else None
     if pos_index is None and param_name not in kwonly:
@@ -177,6 +217,11 @@ def method_call_sites(fn: ast.AST, param_name: str, tree: ast.AST, max_sites: in
         ) or (isinstance(n, ast.Name) and (n.id == name or n.id in _DYNAMIC_NAMES)):
             return None
         if isinstance(n, ast.Attribute) and n.attr in _DYNAMIC_NAMES:
+            return None
+        if isinstance(n, (ast.Import, ast.ImportFrom)) and any(
+            x.name.rsplit(".", 1)[-1] in _DYNAMIC_NAMES or x.asname in _DYNAMIC_NAMES
+            for x in n.names
+        ):
             return None
         if isinstance(n, ast.Constant) and isinstance(n.value, str) and name in n.value:
             return None
@@ -207,6 +252,22 @@ def method_call_sites(fn: ast.AST, param_name: str, tree: ast.AST, max_sites: in
         calls.append(call)
     if not calls or len(calls) > max_sites:
         return None  # zero call sites stay crit
+    defaults = dict(zip(reversed(positional), reversed(a.defaults)))
+    defaults.update({x.arg: d for x, d in zip(a.kwonlyargs, a.kw_defaults) if d is not None})
+    for opt, kwname in opts.items():
+        if opt is None:
+            continue
+        idx = positional.index(opt) - 1 if opt in positional else None
+        for call in calls:
+            v = next((k.value for k in call.keywords if k.arg == opt), None)
+            if v is None and idx is not None and 0 <= idx < len(call.args):
+                v = call.args[idx]
+            if v is None:
+                v = defaults.get(opt)  # the site omits it: the default binds
+            if v is None or not _lit(v) or (
+                kwname == "shell" and getattr(v, "value", True) not in (None, False)
+            ):
+                return None
     bound = []
     for call in calls:
         kw = next((k.value for k in call.keywords if k.arg == param_name), None)
@@ -216,4 +277,19 @@ def method_call_sites(fn: ast.AST, param_name: str, tree: ast.AST, max_sites: in
             bound.append(call.args[pos_index])
         else:
             return None  # relies on the parameter's default
+    if None in opts and not all(_bare_program(b) for b in bound):
+        return None  # a non-literal cwd can pick which relative program runs
     return bound
+
+
+def _bare_program(argv: ast.AST) -> bool:
+    """argv head is a bare program name (no path separator, not relative) or sys.executable."""
+    if not isinstance(argv, (ast.List, ast.Tuple)) or not argv.elts:
+        return False
+    h = argv.elts[0]
+    if isinstance(h, ast.Constant) and isinstance(h.value, str):
+        return bool(h.value) and "/" not in h.value and "\\" not in h.value and h.value[0] != "."
+    return (
+        isinstance(h, ast.Attribute) and h.attr == "executable"
+        and isinstance(h.value, ast.Name) and h.value.id == "sys"
+    )

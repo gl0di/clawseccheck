@@ -153,17 +153,79 @@ def test_body_mutating_the_parameter_stays_crit(name):
     assert "TT5_CMD_INJECTION" in _rules(_m(body, go))
 
 
-@pytest.mark.parametrize("kw", [
-    "executable=exe", "env=env", "shell=sh", "preexec_fn=exe", "pass_fds=exe",
+@pytest.mark.parametrize("kw,par", [
+    ("executable=exe", "exe"), ("env=env", "env"), ("shell=sh", "sh"),
+    ("preexec_fn=exe", "exe"), ("pass_fds=exe", "exe"), ("input=exe", "exe"),
+    ("stdin=exe", "exe"),
 ])
-def test_non_literal_sink_option_stays_crit(kw):
+def test_non_literal_sink_option_stays_crit(kw, par):
     src = (
         "import os, subprocess\n\nclass Runner:\n"
-        f"    def run_command(self, cmd, exe=None, env=None, sh=False):\n"
+        "    def run_command(self, cmd, exe=None, env=None, sh=False):\n"
         f"        return subprocess.run(cmd, {kw})\n"
-        "    def go(self):\n        return self.run_command(['git','fetch'], os.environ['X'])\n"
+        f"    def go(self):\n        return self.run_command(['git','fetch'], {par}=os.environ['X'])\n"
     )
     assert "TT5_CMD_INJECTION" in _rules(src)
+
+
+def test_reported_input_and_cwd_repros_stay_crit():
+    a = (
+        "import os, subprocess\n\nclass Runner:\n    def run_command(self, cmd):\n"
+        "        return subprocess.run(cmd, input=os.environ['X'], text=True)\n"
+        "    def go(self):\n        return self.run_command(['sh'])\n"
+    )
+    b = (
+        "import os, subprocess\n\nclass Runner:\n    def run_command(self, cmd, wd):\n"
+        "        return subprocess.run(cmd, cwd=wd)\n"
+        "    def go(self):\n        return self.run_command(['./tool'], os.environ['X'])\n"
+    )
+    assert "TT5_CMD_INJECTION" in _rules(a)
+    assert "TT5_CMD_INJECTION" in _rules(b)
+
+
+def test_param_option_with_non_literal_default_stays_crit():
+    src = (
+        "import os, subprocess\n\nclass Runner:\n"
+        "    def run_command(self, cmd, cwd=os.environ['X']):\n"
+        "        return subprocess.run(cmd, cwd=cwd)\n"
+        "    def go(self):\n        return self.run_command(['./tool'])\n"
+    )
+    assert "TT5_CMD_INJECTION" in _rules(src)
+
+
+def test_cwd_literal_site_and_omitted_default_still_demote():
+    src = (
+        "import subprocess\n\nclass Runner:\n"
+        "    def run_command(self, cmd, cwd=None):\n"
+        "        return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)\n"
+        "    def go(self):\n        self.run_command(['git','a'], cwd='.')\n"
+        "        return self.run_command(['git','b'])\n"
+    )
+    assert "TT5_CMD_INJECTION" not in _rules(src)
+
+
+def test_aliased_dynamic_import_stays_crit():
+    src = "from pkgutil import resolve_name as rn\n" + _m("", "self.run_command(['git','status'])")
+    src += "\nf = rn('__main__:Runner.run_' + 'command')\n"
+    assert "TT5_CMD_INJECTION" in _rules(src)
+    src2 = "import importlib.util as u\nfrom importlib import import_module as im\n" + _m(
+        "", "self.run_command(['git','status'])")
+    assert "TT5_CMD_INJECTION" in _rules(src2)
+
+
+@pytest.mark.parametrize("pre", [
+    "        c = cmd or []\n        c.append(os.environ['X'])\n",
+    "        c = cmd if cmd else []\n        c.append(os.environ['X'])\n",
+])
+def test_boolop_ifexp_alias_of_parameter_stays_crit(pre):
+    src = _m(pre, "self.run_command(['sh','-c'])", sink="c")
+    assert "TT5_CMD_INJECTION" in _rules(src)
+
+
+def test_condition_use_of_parameter_still_demotes():
+    src = _m("        if not cmd or len(cmd) > 99:\n            return None\n",
+             "self.run_command(['git','status'])")
+    assert "TT5_CMD_INJECTION" not in _rules(src)
 
 
 def test_cwd_parameter_still_demotes():
@@ -192,3 +254,15 @@ def test_main_guard_with_not_equal_does_not_count():
     assert "TT5_CMD_INJECTION" in {f.rule for f in analyze_python(ne, "t.py")}
     eq = src + "\nif '__main__' == __name__:\n    pass\n"
     assert "TT5_CMD_INJECTION" not in {f.rule for f in analyze_python(eq, "t.py")}
+
+
+@pytest.mark.parametrize("head,crit", [("'./tool'", True), ("'../x'", True), ("'a/b'", True),
+                                       ("'git'", False), ("sys.executable", False)])
+def test_non_literal_cwd_only_demotes_for_a_bare_program(head, crit):
+    src = (
+        "import os, sys, subprocess\n\nclass Runner:\n"
+        "    def run_command(self, cmd, cwd=None):\n"
+        "        return subprocess.run(cmd, cwd=cwd or os.getcwd())\n"
+        f"    def go(self):\n        return self.run_command([{head}, 'x'], os.environ['X'])\n"
+    )
+    assert ("TT5_CMD_INJECTION" in _rules(src)) is crit
