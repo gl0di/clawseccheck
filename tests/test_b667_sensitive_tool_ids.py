@@ -17,10 +17,10 @@ from pathlib import Path
 
 import pytest
 from _distgrounding import (
+    catalog_text,
     _JS_EXTS,
     catalog_category_ids,
     catalog_tool_ids,
-    dist_file,
     require_dist,
 )
 
@@ -175,9 +175,7 @@ def test_the_id_set_and_the_hint_tuple_stay_disjoint_in_kind():
 def _catalog_text() -> str:
     """B-728: `files[0]` used to pick a bundle by sort order and a zero match used to read
     as "not installed". One file, chosen by the constant it declares, or a named failure."""
-    return dist_file("tool-catalog-*.js", symbol="CORE_TOOL_DEFINITIONS",
-                     contains="CORE_TOOL_DEFINITIONS").read_text(
-        encoding="utf-8", errors="replace")
+    return catalog_text()
 
 
 # C-472: ONE parser, because two copies of it drifted apart the moment the catalog moved.

@@ -328,6 +328,15 @@ def dist_text(pattern: str, *, symbol: str, contains: str | None = None) -> str:
 
 
 # --------------------------------------------------------------- the tool-catalog records
+def catalog_text() -> str:
+    """The text of the ONE bundle that declares ``CORE_TOOL_DEFINITIONS``. Located by
+    declaration, not filename: OpenClaw 2026.12.17/18 moved the table (and the profile
+    map) out of ``tool-catalog-*`` into one of two ``core-tool-facts-*`` bundles."""
+    return dist_declaring("const CORE_TOOL_DEFINITIONS =",
+                          symbol="CORE_TOOL_DEFINITIONS").read_text(
+        encoding="utf-8", errors="replace")
+
+
 # C-472 / C-683: ONE parser for ``CORE_TOOL_DEFINITIONS``, shared by every test that grounds
 # a tool id against it (B-667, B-674) -- two private copies had already drifted apart once.
 #
