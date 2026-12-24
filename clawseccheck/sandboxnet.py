@@ -10,7 +10,7 @@ against carries only the older host / ``container:`` half.
   ``HOST`` and `` host `` are ``host``.
 * Only the driver name is case-insensitive; options are matched as written.
 * ``host`` and ``container:<id>`` are dangerous on every backend.
-* Only for backend ``podman`` (exact, after trim): ``slirp4netns:`` with
+* Only for backend ``podman`` (built-in id, any case, after trim): ``slirp4netns:`` with
   ``allow_host_loopback=true`` (the LAST such option wins), and ``pasta:`` with ``--map-gw``
   (a later ``--no-map-gw`` cancels it), ``--map-host-loopback`` not ``none``, ``-T`` /
   ``--tcp-ns`` not ``none``. Options are comma-separated; a long option may be written as
@@ -49,6 +49,17 @@ def normalize_network(network) -> str:
     return js_trim(network).lower()
 
 
+_BUILTIN_BACKENDS = frozenset({"docker", "podman", "ssh"})
+
+
+def backend_id(value: str) -> str:
+    """The vendor's ``resolveSandboxBackendId`` (OpenClaw 12.17+): a built-in backend id
+    is matched case-insensitively; a plugin backend id keeps its case. ``value`` is
+    already trimmed."""
+    low = value.lower()
+    return low if low in _BUILTIN_BACKENDS else value
+
+
 def resolve_backend(agent_sandbox, fallback: str) -> str:
     """``agentSandbox?.backend?.trim() || defaults?.backend?.trim() || "docker"``: a blank
     string falls through (JS ``||``); a non-string is ignored."""
@@ -56,7 +67,7 @@ def resolve_backend(agent_sandbox, fallback: str) -> str:
     if isinstance(v, str):
         v = js_trim(v)
         if v:
-            return v
+            return backend_id(v)
     return fallback
 
 
@@ -125,7 +136,7 @@ def host_access_reason(network, backend: str):
         return "host"
     if net.startswith("container:"):
         return "container"
-    if isinstance(backend, str) and js_trim(backend) == "podman":
+    if isinstance(backend, str) and backend_id(js_trim(backend)) == "podman":
         # Only the driver NAME is case-insensitive: pasta's options are case-sensitive
         # (-T is --tcp-ns, -t is --tcp-ports, a different thing), so the options are read
         # from the trimmed original, not the lowercased copy.
