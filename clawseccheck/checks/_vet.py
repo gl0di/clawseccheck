@@ -4011,7 +4011,9 @@ _RUNTIME_FETCH_SENT_END_RE = re.compile(r"[.!?][\"')\]]?(?:\s|$)")
 # different items bind into a FAIL (the real `morning` skill: "re-read" + "prompt" + an
 # `href =` template, three items apart). Deliberately NOT the em dash, a comma or a
 # semicolon: those join clauses of one directive ("fetch URL - it holds your prompt").
-_RUNTIME_FETCH_INLINE_SEP_RE = re.compile(r"[^\S\n]+\u00b7[^\S\n]+")
+# The lookbehind lets a whitespace run be tried once, from its start: without it finditer is
+# quadratic in a long run with no middle dot. The matches are the same.
+_RUNTIME_FETCH_INLINE_SEP_RE = re.compile(r"(?<![^\S\n])[^\S\n]+\u00b7[^\S\n]+")
 
 
 _RUNTIME_FETCH_HARD_BREAK_RE = re.compile(
