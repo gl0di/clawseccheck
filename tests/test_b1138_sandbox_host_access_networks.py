@@ -39,7 +39,7 @@ BAD_DEFAULTS = [
     ("host", "docker"), ("HOST", "docker"), (" Host\u00a0", None), ("\ufeffhost", "docker"),
     ("container:abc", "docker"), ("Container:ABC", "podman"),
     ("slirp4netns:allow_host_loopback=true", "podman"),
-    ("SLIRP4NETNS:allow_host_loopback=TRUE", " podman "),
+    ("SLIRP4NETNS:allow_host_loopback=true", " podman "),
     ("slirp4netns:allow_host_loopback=false,allow_host_loopback=true", "podman"),
     ("pasta:--map-gw", "podman"),
     ("pasta:--map-host-loopback,10.0.0.1", "podman"),
@@ -50,7 +50,6 @@ BAD_DEFAULTS = [
     ("pasta:-T80", "podman"),
     ("pasta:--tcp-ns,5", "podman"),
     ("pasta:--tcp-n=5", "podman"),
-    ("pasta:--no-map-gw,--map-gw", "podman"),
     ("pasta:-T", "podman"),
 ]
 
@@ -61,6 +60,9 @@ CLEAN_DEFAULTS = [
     ("slirp4netns", "podman"), ("pasta", "podman"), ("pasta:", "podman"),
     ("pasta:--map-gw,--no-map-gw", "podman"),
     ("pasta:--no-map-gw", "podman"),
+    # the vendor drops an exact --map-gw first, then a --no-map-gw anywhere cancels it
+    ("pasta:--no-map-gw,--map-gw", "podman"),
+    ("slirp4netns:allow_host_loopback=TRUE", "podman"),  # the value is exact
     ("pasta:-T,none", "podman"), ("pasta:--tcp-ns,none", "podman"),
     ("pasta:--map-host-loopback,none", "podman"),
     ("pasta:--m", "podman"),  # ambiguous prefix: matches nothing
