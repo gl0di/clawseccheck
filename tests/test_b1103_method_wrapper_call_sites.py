@@ -11,13 +11,16 @@ Offline, deterministic; writes nothing outside tmp_path.
 """
 from __future__ import annotations
 
+import ast
 import os
 import shutil
+import textwrap
 from pathlib import Path
 
 import pytest
 
 from clawseccheck import audit
+from clawseccheck.methodcalls import method_call_sites
 from clawseccheck.skillast import analyze_python
 
 H = "import os, sys, subprocess\n\n"
@@ -266,3 +269,25 @@ def test_non_literal_cwd_only_demotes_for_a_bare_program(head, crit):
         f"    def go(self):\n        return self.run_command([{head}, 'x'], os.environ['X'])\n"
     )
     assert ("TT5_CMD_INJECTION" in _rules(src)) is crit
+
+
+@pytest.mark.parametrize("copy", ["list(cmd)", "cmd.copy()", "cmd[:]", "cmd + []"])
+def test_a_copied_argv_at_the_sink_is_not_resolved(copy):
+    src = textwrap.dedent(f"""
+        import subprocess
+
+        class R:
+            def run_command(self, cmd):
+                subprocess.run(cmd)
+                c = {copy}
+                return subprocess.run(c)
+
+            def go(self):
+                return self.run_command(["git", "status"])
+
+        if __name__ == "__main__":
+            R().go()
+    """)
+    tree = ast.parse(src)
+    fn = next(n for n in ast.walk(tree) if getattr(n, "name", "") == "run_command")
+    assert method_call_sites(fn, "cmd", tree, 50) is None

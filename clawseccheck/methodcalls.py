@@ -105,6 +105,12 @@ def _body_only_reads(fn: ast.AST, param: str):
         if _is_sink(n):
             if len(n.args) > 1 or any(isinstance(a, ast.Starred) for a in n.args):
                 return None
+            # Every sink in the body must receive the parameter itself: a copy or a derived
+            # argv (``list(cmd) + x``) is not what the call sites prove.
+            if n.args and not (isinstance(n.args[0], ast.Name) and n.args[0].id == param):
+                return None
+            if not n.args and not any(k.arg == "args" for k in n.keywords):
+                return None
             for k in n.keywords:
                 if k.arg is None:
                     return None
