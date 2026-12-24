@@ -1,4 +1,4 @@
-"""CLAWSECCHECK-B-1103: call-site view of a CLASS-METHOD subprocess wrapper.
+"""B-1103: call-site view of a CLASS-METHOD subprocess wrapper.
 
 B-413 layer 2 (`skillast._param_argv_call_sites`) clears `def run(cmd): subprocess.run(cmd)`
 when every intra-file call binds `cmd` to a fixed argv, but only for a bare top-level

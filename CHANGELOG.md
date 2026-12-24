@@ -3,6 +3,58 @@
 All notable changes to ClawSecCheck are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/); versions use [SemVer](https://semver.org/).
 
+## [4.8.0] - 2026-12-24
+
+**This release closes false PASS and false FAIL cases found since 4.7.0, mostly in `--vet`, and
+catches up with OpenClaw 2026.12 changes to sandbox networks and retired exec settings.** No check
+is added or removed. Results change only on the shapes listed below.
+
+### Fixed
+
+**Missed dangers (false PASS)**
+- **Named-pipe reverse shells.** `--vet-skill` now convicts the `mkfifo` shell-to-network loop and
+  its variants by structure, not by one spelling. A help text that quotes the one-liner inside a
+  heredoc is still convicted.
+- **Credentials sent by less direct routes.** A credential read is now followed into an inline or
+  `with`-bound socket, SMTP or HTTP object; a credential environment variable reaching `curl`
+  through redirects, wrappers, pipes or here-strings is warned; command substitutions in a
+  credential-seeded `for` list stay visible; a credential alias in a `curl` body is never dropped.
+- **Argv changed after the call site.** A nested function, or a container or global alias that
+  rewrites the argument list, keeps the command-injection verdict.
+- **In-cluster token exemption.** A second command inside the `Authorization` header is no longer
+  exempted.
+- **`--vet-mcp`.** An unknown flag or subcommand of a package runner no longer hides the package
+  that would be fetched.
+- **Sandbox networks (B4).** `HOST`, `container:<id>` and the Podman `slirp4netns` and `pasta`
+  options that give a container reach into the host now FAIL, like `host`. The Podman option parser
+  follows OpenClaw's own.
+- **B342** folds plugin id case the way OpenClaw does.
+- **`--monitor`** marks a skill fingerprint incomplete when a subdirectory cannot be listed, instead
+  of reading the unread part as unchanged.
+
+**False alarms (false FAIL)**
+- A class-method `subprocess` wrapper whose every call site passes a fixed argument list is no longer
+  reported as command injection. An argument list changed inside the method, or passed on as a copy,
+  stays FAIL.
+- Inserting or replacing an argument at position 1 or later of a fixed command no longer reads as
+  command injection.
+- A sign-in instruction that says a tool will prompt on "any command" is a WARN.
+- Words such as "category" no longer match the secret-access anchor of B63.
+- A checklist separated by middle dots is not read as one runtime-fetch instruction.
+- `--vet-mcp` judges only the package of a runner command, not its other arguments.
+- `mcp.apps` is no longer read as an MCP server.
+- B174 and B194 ignore exec settings that OpenClaw 2026.8.1 and later no longer reads, when the
+  installed version is known; `installPolicy.targets` that narrows the policy is a WARN.
+- A backend written `Docker` no longer makes RISK-12 report that file writes are uncontained.
+- `--watch` no longer rescans without end because of the SQLite side files its own read creates.
+
+### Changed
+- The disclosure text of several residual FAILs now says what the signal cannot tell apart
+  (documentation-only cron persistence, platform-documentation and defensive-quote cases).
+- Grounded on OpenClaw 2026.12.3, including its launcher layout, where the served release lives
+  behind `~/.openclaw/git-install`. A newer OpenClaw gets the usual notice that it is past what this
+  build was checked against.
+
 ## [4.7.0] - 2026-12-03
 
 **This release adds an MCP code-change signal to `--monitor`, refuses a first `--monitor` run on a

