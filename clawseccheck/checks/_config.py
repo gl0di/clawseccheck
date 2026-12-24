@@ -4873,7 +4873,8 @@ def _sandbox_image_advice(sandbox: dict) -> str:
     finding is not rendered with its advice anyway.
     """
     backend = sandbox.get("backend") if isinstance(sandbox, dict) else None
-    if isinstance(backend, str) and backend.strip() and backend.strip() != "docker":
+    if (isinstance(backend, str) and backend.strip()
+            and _sandboxnet.backend_id(backend.strip()) != "docker"):
         return ""
     docker = sandbox.get("docker") if isinstance(sandbox, dict) else None
     image = docker.get("image") if isinstance(docker, dict) else None

@@ -67,7 +67,6 @@ CLEAN_DEFAULTS = [
     # a podman-only shape on any other backend is not the vendor's podman verdict
     ("pasta:--map-gw", "docker"), ("pasta:--map-gw", None),
     ("slirp4netns:allow_host_loopback=true", "docker"),
-    ("pasta:--map-gw", "Podman"),  # backend compares exactly
 ]
 
 
@@ -176,3 +175,20 @@ def test_the_fix_names_the_consent_flag_as_advice_only():
 
 def test_lowercase_t_is_tcp_ports_not_tcp_ns():
     assert check_sandbox(_ctx(_defaults("pasta:-t,80", "podman"))).status == PASS
+
+
+# OpenClaw 12.17+ resolveSandboxBackendId: built-in backend ids are case-insensitive.
+@pytest.mark.parametrize("backend", ["Podman", "PODMAN", " pOdMaN "])
+def test_builtin_backend_id_is_case_insensitive(backend):
+    f = check_sandbox(_ctx(_defaults("pasta:--map-gw", backend=backend)))
+    assert f.status == FAIL
+
+
+def test_docker_backend_any_case_matches_lowercase():
+    assert sandboxnet.backend_id("Docker") == "docker"
+    assert sandboxnet.backend_id("SSH") == "ssh"
+
+
+def test_plugin_backend_id_keeps_its_case():
+    assert sandboxnet.backend_id("MyPlugin") == "MyPlugin"
+    assert sandboxnet.host_access_reason("pasta:--map-gw", "MyPodman") is None
