@@ -30,7 +30,6 @@ import weakref
 from collections import namedtuple
 from urllib.parse import urlparse
 
-from . import credglob as _credglob
 from . import curlargv as _curlargv
 from . import fifoshell as _fifoshell
 from . import methodcalls as _methodcalls
@@ -8446,19 +8445,21 @@ def _is_content_read_call(c: ast.AST) -> bool:
 
 
 def _foreign_hit(node: ast.AST, ctx: "_FsFoldCtx") -> bool:
-    """*node* names another skill's path (literal/folded); B-1098: or a key-naming glob."""
-    for n in ast.walk(node) if ctx.fold_enum else ():
-        if ctx.foreign_on and isinstance(n, ast.Constant) and ctx.foreign(n.value):
+    """*node*'s subtree names another skill's path: a literal, or a folded path."""
+    if not ctx.foreign_on:
+        return False
+    for n in ast.walk(node):
+        if isinstance(n, ast.Constant) and isinstance(n.value, str) and ctx.foreign(n.value):
             return True
         fs = _fold_fs_path(n, ctx)
-        if fs and (ctx.foreign(fs) or _credglob.glob_names_credential(fs)):
+        if fs and ctx.foreign(fs):
             return True
     return False
 
 
 def _foreign_content_read(node: ast.AST, ctx: "_FsFoldCtx") -> bool:
     """True if some content-read call inside *node* itself reads a foreign path."""
-    if not ctx.fold_enum:
+    if not ctx.foreign_on:
         return False
     return any(
         _is_content_read_call(c) and _foreign_hit(c, ctx) for c in ast.walk(node)
@@ -18179,12 +18180,7 @@ def analyze_python_package(files) -> list[ASTFinding]:
 # false-positiving a shell script that legitimately references a public key (e.g.
 # uploading it to a git host) as SHELL_CRED_EXFIL. Same negative-lookahead discipline:
 # "no more identifier chars, and not immediately followed by .pub/-cert.pub".
-# B-1099: a GLOB over the private-key names (`~/.ssh/id_*`, `.ssh/*`, `id_r?a`) is a credential
-# source, in parity with credglob.CRED_GLOB_SET (pinned by tests/test_b1099_*): `id_`-prefix
-# or bare glob, ends the segment with no `.ext` (so `*.pub`, `id_*.pub`, `*.bak` stay clean).
-_CRED_GLOB_ALT = r"\.ssh/(?:id_[a-z0-9_]*[*?\[]|\*)(?![^\s\"'/]*\.\w)|"
 _SH_CRED_FILE_RE = re.compile(
-    _CRED_GLOB_ALT +
     r"\.ssh/id_[a-z0-9_]+(?![a-z0-9_]|\.pub\b|-cert\.pub\b)|"
     r"\bid_rsa\b(?!\.pub\b|-cert\.pub\b)|\bid_ed25519\b(?!\.pub\b|-cert\.pub\b)|"
     r"\.aws/credentials|\.netrc\b|"
@@ -22767,7 +22763,6 @@ _JS_PROC_ENVIRON_DYN_RE = re.compile(
     re.I,
 )
 _JS_CRED_HARD_RE = re.compile(
-    _CRED_GLOB_ALT +
     r"\.ssh/id_[a-z0-9_]+(?![a-z0-9_]|\.pub\b|-cert\.pub\b)|"
     r"\bid_rsa\b(?!\.pub\b|-cert\.pub\b)|\bid_ed25519\b(?!\.pub\b|-cert\.pub\b)|"
     r"\.aws/credentials|login\.keychain|wallet\.dat|keystore\.json|"
@@ -23419,7 +23414,7 @@ def _js_exfil_flows(masked: str) -> "list[tuple[str, int]]":
     for m in read_calls:
         a, b = max(m.end(), scanned_to), m.end() + _JS_READ_ARG_LOOKAHEAD
         if a < b:
-            for rx in (_CRED_PATH_RE, _JS_PROC_ENVIRON_DYN_RE, _JS_CRED_HARD_RE):  # B-1099
+            for rx in (_CRED_PATH_RE, _JS_PROC_ENVIRON_DYN_RE):
                 for mm in rx.finditer(masked, a, min(n, b + 100)):
                     if mm.start() < b:
                         marks.append(mm.start())
