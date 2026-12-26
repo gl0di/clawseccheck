@@ -217,9 +217,8 @@ def test_dist_still_grants_read_to_exactly_the_profiles_we_name():
     C-744: read through ``catalog_tool_records`` (the structural reader of the 2026.10.5
     ``coreTools(...)`` form, which falls back to nothing on the old one-literal-per-tool form),
     not a regex over the layout that went blind when the vendor rewrote the catalog."""
-    from _distgrounding import catalog_tool_records
-    text = dist_text("tool-catalog-*.js", symbol="CORE_TOOL_DEFINITIONS",
-                     contains="CORE_TOOL_DEFINITIONS")
+    from _distgrounding import catalog_text, catalog_tool_records
+    text = catalog_text()
     records = catalog_tool_records(text)
     assert records.get("read"), "the read tool entry moved — re-ground _PROFILES_GRANTING_READ"
     named = set(records["read"]["profiles"])
@@ -235,9 +234,8 @@ def test_dist_group_fs_membership_matches_core_tool_definitions():
     that guard, so the next vendor addition is caught mechanically instead of by
     inspection. See ``_GROUP_FS_MEMBERS``'s own comment for why the drift was inert
     rather than a lying-PASS."""
-    from _distgrounding import catalog_tool_records
-    text = dist_text("tool-catalog-*.js", symbol="CORE_TOOL_DEFINITIONS",
-                     contains="CORE_TOOL_DEFINITIONS")
+    from _distgrounding import catalog_text, catalog_tool_records
+    text = catalog_text()
     members = {tool_id for tool_id, rec in catalog_tool_records(text).items()
                if rec["sectionId"] == "fs"}
     assert members, "no fs-sectioned tool found — re-ground _GROUP_FS_MEMBERS"

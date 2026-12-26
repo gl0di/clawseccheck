@@ -26,6 +26,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Callable
 
+from . import sandboxnet as _sandboxnet
 from . import attest as _attest
 from . import mcpsurface as _mcpsurface
 from . import trajectory as _trajectory
@@ -709,7 +710,7 @@ def _resolve_sandbox_backend(sandbox: dict, fallback: str) -> str:
     """
     v = sandbox.get("backend") if isinstance(sandbox, dict) else None
     if isinstance(v, str):
-        v = v.strip()
+        v = _sandboxnet.backend_id(v.strip())
     return v or fallback
 
 

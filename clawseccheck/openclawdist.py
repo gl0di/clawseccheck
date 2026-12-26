@@ -487,7 +487,11 @@ def self_reported_version(config: "dict | None") -> str:
 # check), one state column added to a table no reader selects (state schema v41), Doctor
 # migrations identical; snapshots and citations re-stamped, the B391 row added, both windowed
 # ports re-validated with unchanged batteries.
-GROUNDED_MAX_VERSION: "tuple[int, int, int]" = (2026, 12, 1)
+# Raised to 2026.12.3 on 2026-12-05 (C-813), over 2026.12.1 (2026.12.2 was never installed): config
+# schema +0/-0, state schema v41 unchanged, Doctor migrations identical; snapshots and citations
+# re-stamped, the B391 row added, both windowed ports re-validated with unchanged batteries. The
+# served build now lives in a release directory behind ~/.openclaw/git-install (B-1124).
+GROUNDED_MAX_VERSION: "tuple[int, int, int]" = (2026, 12, 3)
 
 
 def grounding_gap(installed_version: "str | None"):

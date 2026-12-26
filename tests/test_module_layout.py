@@ -44,6 +44,11 @@ _MAX_LINES = 1200
 # tracked debt, not a free pass — trim it as the I-022 modularization lands (the
 # companion staleness test fails if an exemption no longer applies).
 _EXEMPT = {
+    "watch.py": "~1,253 lines - sat at EXACTLY 1,200. CLAWSECCHECK-B-1130 added the own-scan "
+                "SQLite sidecar filter (_is_own_scan_noise, ~55 lines incl. the measured "
+                "rationale) that stops --watch rescanning on the -wal/-shm events its own "
+                "read-only scan causes. Tracked debt: the helper is a leaf and can move to its "
+                "own module when the watcher is next split.",
     # CLAWSECCHECK-B-887 (2026-09-23): 1,102 -> 1,263 lines (net +161). Closes the
     # case-fold gap that let three prior rounds each break the invariant that a
     # re.I-compiled pattern's confusable fold must commute with case: capital
@@ -185,7 +190,7 @@ _EXEMPT = {
     # says it is not alone — `checks/_mcp.py` sits at 97% of its own tolerance, and five
     # more modules are past 70%. That whole table needs a restate-and-reconsider pass, not
     # one entry at a time as each next commit trips it.
-    "checks/_lifecycle.py": "~9,828 lines (restated 2026-10-14, C-727/C-731 — was ~9,258; "
+    "checks/_lifecycle.py": "~10,357 lines (restated 2026-12-21, B-1137 — was ~9,828; "
                             "unreadable and not-understood files answer UNKNOWN in B79/B136/"
                             "B176/B356/B104, and B136 reads every valid spelling of a "
                             "trusted project. Restated 2026-10-08, C-648 — was ~8,208; B176's "
@@ -535,7 +540,7 @@ _EXEMPT = {
                "predicates they share would separate a chain from its own evidence. A finer "
                "split (one module per severity tier, or rules/ + predicates.py) is a later "
                "cycle.",
-    "skillast.py": "~23,400 lines (restated 2026-11-09 for B-1086, +~115: names rebound from a global/nonlocal scope off the lexical chain and dynamic namespace writes fail the in-cluster string resolution closed; before that 2026-11-09 for the B-1083/B-1084/B-1085 cross-function flow follow-ups, +~190: overflow fail-closed through helper-call seeds, scope-aware string-map resolution, long-constant credential paths; before that 2026-11-08 for B-1047, +~690: the scoped cross-function credential-flow pass `_xf_cred_flow_findings` (return -> sink-parameter origin propagation, linear); before that for the 2026-11-07 fix round, +~700: B-1057/B-1058/B-1059 cred-exfil sinks and path folding, B-1060 OpenClaw cred store, B-1063/B-1065/B-1066 shell body/DNS/staged-upload rules with linear taint worklists; before that 2026-11-07 for B-1040/B-1041/B-1042, +~600: sys.executable closed-option-list, fixed-head command lists, append-built heads, flag resolution and posix_spawn, all in the TT5 classifier; before that 2026-11-07 for B-1022/B-1023/B-1024, +~550 over the 2026-10-30 claim: TT5 argv-mutation, Windows-suffix and os.exec/os.spawn rules next to the existing TT5 classifier, which they reuse; before that 2026-10-30 for B-1005, +~1117: the JS "
+    "skillast.py": "~24,100 lines (restated 2026-12-24 for the 4.8.0 set, +~700: the B-1048/B-1142 named-pipe reverse-shell structure rule, B-1027/B-1028 shell loop parsing, B-1097/B-1100/B-1102 shell and inline-script credential sinks, B-1104 index-aware TT5 and the B-1103 wrapper wiring; the new parsing went into the leaves fifoshell.py and methodcalls.py where it could; before that ~23,400 lines, restated 2026-11-09 for B-1086, +~115: names rebound from a global/nonlocal scope off the lexical chain and dynamic namespace writes fail the in-cluster string resolution closed; before that 2026-11-09 for the B-1083/B-1084/B-1085 cross-function flow follow-ups, +~190: overflow fail-closed through helper-call seeds, scope-aware string-map resolution, long-constant credential paths; before that 2026-11-08 for B-1047, +~690: the scoped cross-function credential-flow pass `_xf_cred_flow_findings` (return -> sink-parameter origin propagation, linear); before that for the 2026-11-07 fix round, +~700: B-1057/B-1058/B-1059 cred-exfil sinks and path folding, B-1060 OpenClaw cred store, B-1063/B-1065/B-1066 shell body/DNS/staged-upload rules with linear taint worklists; before that 2026-11-07 for B-1040/B-1041/B-1042, +~600: sys.executable closed-option-list, fixed-head command lists, append-built heads, flag resolution and posix_spawn, all in the TT5 classifier; before that 2026-11-07 for B-1022/B-1023/B-1024, +~550 over the 2026-10-30 claim: TT5 argv-mutation, Windows-suffix and os.exec/os.spawn rules next to the existing TT5 classifier, which they reuse; before that 2026-10-30 for B-1005, +~1117: the JS "
                    "credential-read-to-sink flow pass in `analyze_javascript` -- "
                    "JS_CRED_EXFIL_FLOW / JS_SECRET_FILE_FLOW / JS_ENV_EXFIL_FLOW, with its "
                    "frame scanner and bounded LHS/RHS parsing. A new detector family, so the "

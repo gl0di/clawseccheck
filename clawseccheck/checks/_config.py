@@ -12,6 +12,7 @@ from .. import pathprobe
 from .. import attest as _attest
 from .. import openclawdist as _openclawdist
 from .. import retiredformats as _retiredformats
+from .. import sandboxnet as _sandboxnet
 from .. import sockets as _sockets
 from .. import toolgrant as _toolgrant
 from ..catalog import (
@@ -1137,6 +1138,27 @@ def _multi_agent_note(ctx: Context) -> str:
     )
 
 
+_NET_FIX = (
+    "Set the sandbox docker.network to 'bridge', 'none' or a custom bridge network name "
+    "(OpenClaw's own audit rates this network critical even when "
+    "sandbox.dangerous_network_mode is true)"
+)
+
+
+def _net_evidence(scope: str, network, reason: str) -> str:
+    """B-1138 evidence line. The ``host`` wording is the pre-existing one, byte for byte
+    (baseline fingerprints hash it); the new shapes name the network the user wrote."""
+    if reason == "host":
+        text = "docker.network=host (no network isolation)"
+        return f"{scope}.{text}"
+    shown = str(network).strip()[:80]
+    if reason == "container":
+        what = "joins another container's network namespace"
+    else:
+        what = "gives the Podman sandbox a path to host services"
+    return f"{scope}.docker.network={shown} ({what})"
+
+
 def _peragent_sandbox_evidence(cfg: dict) -> list:
     """Unsafe per-agent sandbox OVERRIDES under agents.list[].sandbox.* (real schema:
     agents.list[N].sandbox.{mode,docker.network,docker.binds,workspaceAccess}). B4 otherwise
@@ -1155,6 +1177,8 @@ def _peragent_sandbox_evidence(cfg: dict) -> list:
         if isinstance(_defaults_sandbox, dict) else None
     if not isinstance(_defaults_sandbox, dict):
         _defaults_sandbox = {}
+    _defaults_docker = _defaults_sandbox.get("docker")
+    _defaults_docker = _defaults_docker if isinstance(_defaults_docker, dict) else {}
     for _agent in agent_roster(cfg):  # B-699: agents.entries as well as agents.list
         a = _agent.entry
         sb = a.get("sandbox")
@@ -1170,8 +1194,19 @@ def _peragent_sandbox_evidence(cfg: dict) -> list:
         # vendor discards this agent's entire `sandbox.docker` under shared scope, not
         # just the binds half of it (see the comment block just below).
         _scope = _resolve_sandbox_scope(sb, _defaults_sandbox)
-        if docker.get("network") == "host" and _scope != "shared":
-            out.append(f"agent '{name}': sandbox.docker.network=host (no network isolation)")
+        if _scope != "shared":
+            # B-1138: effective network = the agent's own docker.network, else the
+            # defaults' (a podman agent inherits a dangerous defaults network); backend =
+            # the agent's, else the defaults', else docker. An inherited network that the
+            # defaults leg already reports under the same backend is not repeated.
+            _own_net = docker.get("network")
+            _net = _own_net if _own_net is not None else _defaults_docker.get("network")
+            _be = _sandboxnet.resolve_backend(sb, _sandboxnet.resolve_backend(
+                _defaults_sandbox, "docker"))
+            _why = _sandboxnet.host_access_reason(_net, _be)
+            if _why and (_own_net is not None or not _sandboxnet.host_access_reason(
+                    _net, _sandboxnet.resolve_backend(_defaults_sandbox, "docker"))):
+                out.append(_net_evidence(f"agent '{name}': sandbox", _net, _why))
         # B-673: two false FAILs lived in the four lines this replaces, and both were
         # Golden Rule #5 violations because `check_sandbox` turns any entry here into a
         # hard FAIL.
@@ -4838,7 +4873,8 @@ def _sandbox_image_advice(sandbox: dict) -> str:
     finding is not rendered with its advice anyway.
     """
     backend = sandbox.get("backend") if isinstance(sandbox, dict) else None
-    if isinstance(backend, str) and backend.strip() and backend.strip() != "docker":
+    if (isinstance(backend, str) and backend.strip()
+            and _sandboxnet.backend_id(backend.strip()) != "docker"):
         return ""
     docker = sandbox.get("docker") if isinstance(sandbox, dict) else None
     image = docker.get("image") if isinstance(docker, dict) else None
@@ -4874,8 +4910,16 @@ def check_sandbox(ctx: Context) -> Finding:
         ev.append("agents.defaults.sandbox.mode is off (exec runs on the host)")
     # Real path: agents.defaults.sandbox.docker.network (not sandbox.network_mode)
     docker_network = dig(cfg, "agents.defaults.sandbox.docker.network")
-    if docker_network == "host":
-        ev.append("agents.defaults.sandbox.docker.network=host (no network isolation)")
+    # B-1138: the vendor compares after trim + lowercase, treats container:<id> like host,
+    # and (Podman only, 2026.12.11+) rates slirp4netns/pasta host-reach options critical
+    # whatever dangerous_network_mode says; the flag is advice text only, never read.
+    _dsb = (cfg.get("agents") or {}).get("defaults") if isinstance(cfg.get("agents"), dict) else None
+    _dsb = _dsb.get("sandbox") if isinstance(_dsb, dict) else None
+    _dsb = _dsb if isinstance(_dsb, dict) else {}
+    _default_backend = _sandboxnet.resolve_backend(_dsb, "docker")
+    _net_reason = _sandboxnet.host_access_reason(docker_network, _default_backend)
+    if _net_reason:
+        ev.append(_net_evidence("agents.defaults.sandbox", docker_network, _net_reason))
     # Real path: agents.defaults.sandbox.docker.binds (not sandbox.bind_mount). C-454:
     # extraction via the shared `_sandbox_docker_binds` (checks/_shared.py) rather than
     # this function's own isinstance chain. NOT `dig(cfg, "agents.defaults.sandbox")`:
@@ -4970,8 +5014,10 @@ def check_sandbox(ctx: Context) -> Finding:
                 "Set agents.defaults.sandbox.mode to 'all' ('non-main' keeps the agent's "
                 "own main session on the host)"
             )
-        if docker_network == "host":
+        if _net_reason == "host":
             fixes.append("Set agents.defaults.sandbox.docker.network to 'bridge' (not 'host')")
+        elif _net_reason:
+            fixes.append(_NET_FIX)
         if binds:
             if _bind_mentions_docker_sock(binds):
                 fixes.append(
@@ -5202,6 +5248,8 @@ _NODE_WORKER_DEFAULT_IMAGE_BY_BUILD = {
     (2026, 11, 12): "node:24.22.1-slim",
     (2026, 11, 13): "node:24.22.1-slim",
     (2026, 12, 1): "node:24.22.1-slim",
+    (2026, 12, 3): "node:24.22.1-slim",
+    (2026, 12, 10): "node:24.22.1-slim",
 }
 
 

@@ -283,7 +283,7 @@ def test_allow_insecure_path_and_symlink_command_no_trusted_dirs_still_fails(tmp
     assert any("allowInsecurePath" in e for e in r.evidence)
 
 
-def test_narrow_targets_list_does_not_affect_verdict(tmp_path):
+def test_narrow_targets_list_is_not_a_pass_b1137(tmp_path):
     home = _home(tmp_path, config={"security": {"installPolicy": {
         "enabled": True,
         "targets": ["skill"],
@@ -293,4 +293,4 @@ def test_narrow_targets_list_does_not_affect_verdict(tmp_path):
         },
     }}})
     r = check_install_policy_gate(collect(home))
-    assert r.status == PASS
+    assert r.status == WARN  # B-1137: skill-only leaves plugin installs ungated

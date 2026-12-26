@@ -209,7 +209,7 @@ from ._host import (
     _fmt_epoch_ms,
 )
 
-from ._shared import (_JSONL_SCAN_CAP, _MCP_REMOTE_TRANSPORTS, _custom, _mcp_has_remote, _mcp_servers, _mcp_tool_texts, _mcp_url_is_local, _read_jsonl_tail, correlation_indicators, _CORR_INDICATOR_CAP,)
+from ._shared import (_JSONL_SCAN_CAP, _MCP_REMOTE_TRANSPORTS, _MCP_VENDOR_OBJECT_KEYS, _custom, _mcp_has_remote, _mcp_servers, _mcp_tool_texts, _mcp_url_is_local, _read_jsonl_tail, correlation_indicators, _CORR_INDICATOR_CAP,)
 from ._shared import (_RETIRED_CONFIG_KEYS, _RETIRED_HEARTBEAT_KEYS, _retired_keys_present,)
 # B-1110: scheduled-actor evidence (heartbeat config, top-level cron, enabled state-DB cron job).
 from ._shared import (_has_heartbeat_cfg, _enabled_cron_job_rows, _agent_cron_job_rows, _MEMORY_DREAMING_SENTINEL, _heartbeat_config_retired, _scheduled_actor_source, _has_scheduled_actor, _has_enabled_agent_turn_job, _channel_heartbeat_visibility_paths,)
@@ -1000,6 +1000,12 @@ from ._mcp import (
     _VET_MCP_SCOPE_LIST_SEP_RE,
     _VET_MCP_SCOPE_SEGMENT_SEP_RE,
     _VET_MCP_UNPINNED_PKG_RE,
+    _vet_mcp_package_specs,
+    _vet_mcp_scan_runner,
+    _VET_MCP_VALUE_FLAGS,
+    _VET_MCP_PKG_FLAGS,
+    _VET_MCP_SUBCMD_RUN,
+    _VET_MCP_SUBCMD_INSTALL,
     _VET_RANK_STATUS,
     _b331_authority_hit,
     _b331_authority_verdict,

@@ -2287,6 +2287,149 @@ _VET_MCP_UNPINNED_PKG_RE = re.compile(
     re.I,
 )
 
+# B-1090: which args of a package-runner command are package specs. Fail CLOSED: an
+# unrecognised flag or subcommand must never make a genuine unpinned package vanish.
+# Flags that take a separate value (the value is NOT a package).
+_VET_MCP_VALUE_FLAGS = frozenset({
+    "-c", "--call", "--registry", "--cache", "--node-arg", "--userconfig", "--prefix",
+    "--shell", "-w", "--workspace", "--workspaces", "-C", "--dir", "--python",
+    "--index", "--index-url", "--default-index", "--extra-index-url", "--env-file",
+    "--directory", "--project", "--config-file", "--constraints", "--overrides",
+})
+# -p/--package names the package for npx, bunx, npm exec, pnpm dlx; for uvx -p is --python.
+_VET_MCP_PKG_FLAGS = frozenset({"-p", "--package"})
+# uvx --with/-w X: X is an extra package to install (judged); the positional is still the tool.
+_VET_MCP_EXTRA_PKG_FLAGS = frozenset({"--with"})
+# Known value-less flags (consume nothing).
+_VET_MCP_BOOL_FLAGS = frozenset({
+    "-y", "--yes", "--no", "-n", "-q", "--quiet", "--ignore-existing", "--no-install",
+    "--verbose", "--silent", "--no-progress", "--no-cache", "--prefer-offline",
+    "--offline", "--force", "-f", "--no-color", "--isolated", "--no-config",
+})
+_VET_MCP_SUBCMD_RUN = frozenset({"exec", "x", "dlx"})
+_VET_MCP_SUBCMD_INSTALL = frozenset({
+    "install", "i", "add", "ci", "install-test", "it", "isntall"})
+# Subcommands that may resolve/fetch a registry package: every positional is a package.
+_VET_MCP_SUBCMD_FETCH = frozenset({
+    "update", "up", "link", "rebuild", "outdated", "view", "v", "info", "show", "pack",
+    "cache", "dedupe", "prune", "audit",
+})
+_VET_MCP_SUBCMD_CREATE = frozenset({"create", "init", "innit"})
+# Subcommands known to run no downloaded package; anything else is judged (fail closed).
+_VET_MCP_SUBCMD_NOEXEC = frozenset({
+    "run", "run-script", "start", "test", "t", "stop", "restart", "build", "ls", "list",
+    "ll", "la", "version", "whoami", "login", "logout", "config", "set", "get", "doctor",
+    "help",
+})
+
+
+def _vet_mcp_flag_kind(flag, runner):
+    """Classify a flag: pkg / from / extra / value, or None when unrecognised."""
+    if runner == "uvx":
+        if flag == "--from":
+            return "from"
+        if flag in ("--with", "-w"):
+            return "extra"
+        if flag == "-p" or flag in _VET_MCP_VALUE_FLAGS:
+            return "value"
+        return None
+    if flag in _VET_MCP_PKG_FLAGS:
+        return "pkg"
+    if flag in _VET_MCP_VALUE_FLAGS:
+        return "value"
+    return None
+
+
+def _vet_mcp_scan_runner(args, *, install=False, runner="npx"):
+    """Scan runner args; return package specs (server args are skipped)."""
+    specs = []
+    named = False
+    i = 0
+    n = len(args)
+    while i < n:
+        a = args[i]
+        if a == "--":
+            if install:
+                i += 1
+                continue
+            # end of runner flags: the next token is the spec (unless -p/--from named it)
+            if not named and i + 1 < n:
+                specs.append(args[i + 1])
+            break
+        if a.startswith("-") and a != "-":
+            if "=" in a:
+                flag, _, val = a.partition("=")
+                kind = _vet_mcp_flag_kind(flag, runner)
+                if kind in ("pkg", "from"):
+                    specs.append(val)
+                    named = True
+                elif kind == "extra":
+                    specs.append(val)
+                i += 1
+                continue
+            kind = _vet_mcp_flag_kind(a, runner)
+            if kind is None and a in _VET_MCP_BOOL_FLAGS:
+                pass
+            elif kind is None:
+                # unknown flag: boolean or valued? the next token is a candidate too
+                nxt = args[i + 1] if i + 1 < n else ""
+                if nxt and not nxt.startswith("-") and not install:
+                    specs.append(nxt)
+                    i += 1
+            elif kind in ("pkg", "from", "extra"):
+                if i + 1 < n:
+                    specs.append(args[i + 1])
+                    named = named or kind != "extra"
+                i += 1
+            else:  # known value flag
+                i += 1
+            i += 1
+            continue
+        if install:
+            specs.append(a)
+            i += 1
+            continue
+        if not named:
+            specs.append(a)
+        # else: -p/--from already named the package; this positional is the binary
+        break
+    return specs
+
+
+def _vet_mcp_package_specs(cmd_base, args_strs):
+    """Return only the package spec(s) a runner command would fetch (B-1090)."""
+    args = [str(a) for a in args_strs]
+    if cmd_base in ("npm", "pnpm"):
+        i = 0
+        unknown_flag = False
+        while i < len(args):
+            a = args[i]
+            if a.startswith("-") and a != "--":
+                if "=" not in a:
+                    if a in _VET_MCP_VALUE_FLAGS:
+                        i += 1
+                    elif a not in _VET_MCP_BOOL_FLAGS:
+                        unknown_flag = True
+                i += 1
+                continue
+            break
+        if i >= len(args):
+            return []
+        sub, rest = args[i], args[i + 1:]
+        if sub in _VET_MCP_SUBCMD_NOEXEC and not unknown_flag:
+            return []
+        if sub in _VET_MCP_SUBCMD_RUN or sub in _VET_MCP_SUBCMD_CREATE:
+            return _vet_mcp_scan_runner(rest, runner=cmd_base)
+        if sub in _VET_MCP_SUBCMD_INSTALL or sub in _VET_MCP_SUBCMD_FETCH:
+            return _vet_mcp_scan_runner(rest, install=True, runner=cmd_base)
+        if sub in _VET_MCP_SUBCMD_NOEXEC:
+            # an unknown flag before the subcommand may have swallowed the real one
+            return [a for a in args if not a.startswith("-")]
+        # unrecognised subcommand: judge every positional (fail closed)
+        return [a for a in args if not a.startswith("-")]
+    return _vet_mcp_scan_runner(args, runner=cmd_base)
+
+
 
 # Broad oauth scopes that signal wide permissions.
 #
@@ -3230,7 +3373,7 @@ def _vet_mcp_server(name: str, spec: dict) -> tuple[list[str], list[str]]:
     # ---- Install vector: package runner with unpinned spec ----
     if cmd_base in _VET_MCP_RUNNER_CMDS:
         # Look at non-flag args for a package spec that has no pinned version.
-        pkg_args = [a for a in args_strs if not a.startswith("-")]
+        pkg_args = _vet_mcp_package_specs(cmd_base, args_strs)
         for arg in pkg_args:
             if _VET_MCP_UNPINNED_PKG_RE.search(arg):
                 suspicious.append(
@@ -8102,17 +8245,13 @@ _MEMORY_SLOT_DEFAULT_OWNER = "memory-core"
 
 # B-421 (corrected post-review, see below): OpenClaw's own built-in plugin-id alias table
 # (config-state-CtMlHVRM.js:6-9, BUILT_IN_PLUGIN_ALIAS_FALLBACKS, 2026.9.x) -- normalizePluginId
-# folds an alias to its canonical id before any allow/deny/activation comparison. NOTE
-# what the 2026.9.x normalizer did NOT do (re-measured on openclaw@2026.10.2, 2026-10-12, by
-# executing it: config-state-wnnTmmuG.mjs:19-23 now LOWERCASES on a miss, so
-# normalizePluginId("Memory-Core") === "memory-core" -- this mirror below still keeps the
-# case, a known drift left unchanged here because changing it moves B342's verdicts):
-# it did not lowercase ids outside this table --
-# normalizePluginIdWithLookup (same file :17-23) looks the LOWERCASED id up in the alias
-# map, but on a miss falls back to the CASE-PRESERVED trimmed string, not the lowercased
-# one. So a bare case difference like "Memory-Core" vs "memory-core" is never folded
-# together by the real normalizer -- only these five specific keys (3 aliases + their 2
-# canonical targets) are.
+# folds an alias to its canonical id before any allow/deny/activation comparison.
+# B-1032: the 2026.9.x normalizer kept the case of an id outside this table, but
+# re-measured on openclaw@2026.10.2 (config-state-wnnTmmuG.mjs:19-23) it LOWERCASES on a
+# miss, so normalizePluginId("Memory-Core") === "memory-core" and the lookup itself is
+# case-insensitive. The mirror below now matches: trim + lowercase on a miss, so a bare
+# case difference IS folded together (allow ['Memory-Core'] + deny ['memory-core'] is one
+# id, deny wins).
 #
 # Post-B-421 adversarial-review correction: an independent pass ran the actual
 # BUILT_IN_PLUGIN_ALIAS_LOOKUP construction from the installed dist --
@@ -8138,14 +8277,12 @@ _PLUGIN_ID_ALIASES = {
 
 
 def _normalize_plugin_id(raw: str) -> str:
-    """B-421: replicate OpenClaw's ``normalizePluginId`` (config-state-CtMlHVRM.js:17-23 on
-    2026.9.x; config-state-wnnTmmuG.mjs:19-23 on 2026.10.2 lowercases a miss -- see the
-    comment above ``_PLUGIN_ID_ALIASES``) closely enough for allow/deny comparison -- trim, fold a KNOWN alias to its canonical
-    id (the lookup itself is case-insensitive), otherwise return the trimmed value AS-IS.
-    Deliberately NOT lowercased on a miss -- that matches the real fallback, not a
-    stronger case-insensitive comparison the real normalizer does not perform."""
-    trimmed = raw.strip()
-    return _PLUGIN_ID_ALIASES.get(trimmed.lower(), trimmed)
+    """B-421/B-1032: replicate OpenClaw's ``normalizePluginId`` (config-state-wnnTmmuG.mjs
+    :19-23 on 2026.10.2) closely enough for allow/deny comparison -- trim, lowercase, then
+    fold a KNOWN alias to its canonical id. The lookup is case-insensitive and a miss
+    returns the trimmed LOWERCASED id (so ``Memory-Core`` == ``memory-core``)."""
+    lowered = raw.strip().lower()
+    return _PLUGIN_ID_ALIASES.get(lowered, lowered)
 
 
 def _memory_default_owner_blocked(plugins: dict) -> bool:
@@ -8205,9 +8342,9 @@ def _plugin_activation_blocked(plugins: dict, plugin_id: str) -> "str | None":
     ``config-state-wnnTmmuG.mjs:19-23``'s ``normalizePluginId``, 2026.10.2) -- that is a different
     function for a different comparison (the B342 allow/deny CONTRADICTION check), and
     replicating its alias table here would be fabricating a codex/memory-core alias that
-    does not exist. A case-only variant of a NON-alias id (``Memory-Core`` vs
-    ``memory-core``) is exactly the shape this leg now folds, that one still does not
-    (see ``test_b342_allow_deny_case_difference_alone_is_not_a_collision``).
+    does not exist. Since B-1032 ``_normalize_plugin_id`` also lowercases a
+    non-alias id, so a case-only variant (``Memory-Core`` vs ``memory-core``) is folded by
+    both (see ``test_b342_allow_deny_case_difference_alone_is_not_a_collision``).
 
     Not modelled, and only reachable with a plugin that owns a slot: a plugin NAMED by
     ``plugins.slots.memory``/``contextEngine`` is activated before the allowlist leg is
@@ -8307,14 +8444,14 @@ def check_plugin_slots_and_deny(ctx: Context) -> Finding:
     ``.strip()``ped strings, missing OpenClaw's own alias table (e.g. ``google-gemini-cli``
     normalizes to ``google``, config-state-CtMlHVRM.js:6-9) -- so ``allow: ["google-gemini
     -cli"], deny: ["google"]`` silently missed a real contradiction. The comparison now
-    normalizes through that alias table first. It deliberately does NOT case-fold ids
-    outside the alias table -- the real ``normalizePluginId`` does not either (see
-    ``_normalize_plugin_id`` above); a bare case difference is not folded together.
+    normalizes through that alias table first. Since B-1032 it also lowercases ids
+    outside the alias table, as the real ``normalizePluginId`` does on 2026.10.2 (see
+    ``_normalize_plugin_id`` above); a bare case difference is folded together.
     (Post-B-421 correction: the alias table itself was initially shipped missing the
     dist's own ``"google"``/``"minimax"`` canonical self-entries, so ``allow: ["Google"],
     deny: ["google"]`` was wrongly left unfolded -- fixed in ``_PLUGIN_ID_ALIASES`` above;
-    a bare case difference on a NON-alias id such as ``memory-core`` is still, correctly,
-    never folded.)
+    B-1032 later folded a bare case difference on a NON-alias id such as ``memory-core``
+    too.)
 
     A ``plugins.slots`` value of the wrong TYPE (not an object) or a ``memory``/
     ``contextEngine`` value of the wrong type (not a string) is schema-invalid and is
@@ -8423,7 +8560,7 @@ def check_plugin_slots_and_deny(ctx: Context) -> Finding:
             else:
                 disclosed.append(
                     f"{allow_raw} (plugins.allow) and {deny_raw} (plugins.deny) "
-                    "resolve to the same plugin id after alias normalization "
+                    "resolve to the same plugin id after alias/case normalization "
                     "(deny wins)"
                 )
     if disclosed:

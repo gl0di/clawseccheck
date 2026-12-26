@@ -214,6 +214,54 @@ def _bounded_watch_dirs(root: Path, max_dirs: int = DEFAULT_MAX_WATCH_DIRS
     return dirs, capped
 
 
+# ------------------------------------------------- our own scan is not a change (B-1130)
+#
+# Every `--monitor` re-scan opens OpenClaw's SQLite databases read-only. That rewrites the `-shm`
+# (WAL index) sidecar and opens `<db>-wal` O_RDWR, raising IN_CLOSE_WRITE on it with no content
+# change, so the watcher started the next scan the moment one finished, forever.
+# Ignored, and only where OpenClaw keeps its databases (`state/`, `agents/`):
+#   * `-shm`     the WAL index: never holds a row.
+#   * `-journal` the rollback journal: the database file itself still triggers at commit.
+#   * `-wal`     ONLY for an event whose mask is exactly IN_CLOSE_WRITE (measured: our read-only
+#                open closes a write-opened fd without writing). A commit is IN_MODIFY;
+#                create/delete/rename/attrib and any mixed mask still trigger. The poll watcher
+#                passes no mask and so never ignores a `-wal`.
+# Never ignored: anything outside `state/`/`agents/`, anything under skills / plugins /
+# extensions / node_modules, configs, and logs.
+_SIDECAR_SUFFIXES = ("-shm", "-journal")
+_WAL_SUFFIX = "-wal"
+_SQLITE_DB_SUFFIXES = (".sqlite", ".sqlite3", ".db")
+_SIDECAR_HOME_DIRS = frozenset({"state", "agents"})
+_NEVER_IGNORED_DIRS = frozenset({"skills", "plugins", "extensions", "node_modules"})
+
+
+def _is_own_scan_noise(root: Path, path, mask: "int | None" = None) -> bool:
+    """True for a path that is only an SQLite sidecar our own scan touches (see above).
+
+    *mask* is the inotify event mask when known: a ``-wal`` is noise only for a
+    close-write-only event; ``None`` never treats a ``-wal`` as noise.
+    """
+    name = os.path.basename(str(path))
+    suffix = next((s for s in _SIDECAR_SUFFIXES if name.endswith(s)), None)
+    if suffix is None and name.endswith(_WAL_SUFFIX):
+        if mask is None or mask & ~IN_CLOSE_WRITE:
+            return False
+        suffix = _WAL_SUFFIX
+    if suffix is None or not name[:-len(suffix)].lower().endswith(_SQLITE_DB_SUFFIXES):
+        return False
+    rel = None
+    for base in (root, Path(os.path.realpath(root))):
+        try:
+            rel = Path(path).relative_to(base)
+            break
+        except ValueError:
+            continue
+    if rel is None or len(rel.parts) < 2:
+        return False  # not under the watched root, or directly in it: not ours to ignore
+    dirs = [d.lower() for d in rel.parts[:-1]]
+    return dirs[0] in _SIDECAR_HOME_DIRS and not _NEVER_IGNORED_DIRS.intersection(dirs)
+
+
 # ------------------------------------------------------------------- watcher classes
 
 class Watcher:
@@ -291,9 +339,12 @@ class InotifyWatcher(Watcher):
                     # The watch itself was removed (directory deleted/unmounted).
                     self._wd_to_path.pop(wd, None)
                     continue
+                parent = self._wd_to_path.get(wd)
+                if (parent is not None and name and not mask & IN_ISDIR
+                        and _is_own_scan_noise(self._root, parent / os.fsdecode(name), mask)):
+                    continue  # our own scan's SQLite sidecar: not a change
                 changed = True
                 if (mask & (IN_CREATE | IN_MOVED_TO)) and (mask & IN_ISDIR):
-                    parent = self._wd_to_path.get(wd)
                     if parent is not None:
                         self._watch_new_tree(parent / os.fsdecode(name))
         return changed
@@ -358,7 +409,9 @@ class PollWatcher(Watcher):
         time.sleep(min(max(0.0, timeout), self._poll_interval_s))
         new_snap, capped = self._scan()
         self.capped = capped
-        changed = new_snap != self._snapshot
+        old = self._snapshot
+        changed = any(old.get(p) != new_snap.get(p) and not _is_own_scan_noise(self._root, p)
+                      for p in old.keys() | new_snap.keys())
         self._snapshot = new_snap
         return changed
 

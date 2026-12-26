@@ -91,7 +91,7 @@ from .gypbuild import (  # noqa: F401 - re-exported: B-1004 build steps
     parse_gyp_build_config,
     runs_inline_code,
 )
-from .safeio import walk_dir_safely
+from .safeio import read_user_file, walk_dir_safely
 
 # Bounds. OpenClaw's real tree measured 380 packages and ClawHub's 39 (2026-08-04; 398 for
 # OpenClaw on 2026.9.5, 2026-09-19), so
@@ -230,6 +230,10 @@ def find_package_root(binary_name: str, *, which=None,
     to an unrelated tree - and the check would report on it as though it were OpenClaw's.
     Returns None when nothing on PATH resolves to a package that names itself correctly;
     the caller must treat that as UNKNOWN, never as a clean tree.
+
+    An accepted root carrying OpenClaw's launcher marker is redirected to the package the
+    launcher actually serves (:func:`follow_launcher_marker`, B-1124), or None when that
+    redirect cannot be verified.
     """
     resolver = which if which is not None else _default_which()
     try:
@@ -244,7 +248,7 @@ def find_package_root(binary_name: str, *, which=None,
         for _ in range(_ROOT_SEARCH_DEPTH if cur is not None else 0):
             data = _read_manifest(cur / "package.json")
             if data is not None and data.get("name") == binary_name:
-                return cur
+                return follow_launcher_marker(cur, binary_name)
             if cur.parent == cur:
                 break
             cur = cur.parent
@@ -263,8 +267,60 @@ def find_package_root(binary_name: str, *, which=None,
                  else _conventional_package_roots(binary_name)):
         data = _read_manifest(Path(root) / "package.json")
         if data is not None and data.get("name") == binary_name:
-            return Path(root)
+            return follow_launcher_marker(Path(root), binary_name)
     return None
+
+
+# B-1124: OpenClaw 2026.12.3 moved to a "git-install launcher" layout. The npm package
+# root PATH still resolves to stays in place (name "openclaw", the OLD version) but now
+# holds this marker, whose content is the absolute path of
+# `~/.openclaw/git-install/openclaw-launcher.mjs`. The launcher runs
+# `dirname(launcher)/openclaw/dist/...`, and that `openclaw` slot is a symlink to
+# `releases/<id>/openclaw` - the package actually served. Measured 2026-12-05: npm root
+# 2026.12.1 with the marker, slot 2026.12.3.
+LAUNCHER_MARKER = ".openclaw-launcher"
+_MAX_LAUNCHER_MARKER_BYTES = 4096
+
+
+def follow_launcher_marker(root, binary_name: str) -> "Path | None":
+    """The package actually served from an accepted (name-verified) *root*.
+
+    No marker: *root* unchanged. A marker that names a launcher whose sibling
+    ``<binary_name>`` slot is a package naming itself *binary_name*: that slot, resolved.
+    A marker that is present but unreadable, oversized, not an absolute path, or whose
+    slot fails the name check: None. The marker proves *root* is NOT what runs, so handing
+    *root* back would answer with a stale tree as though it were the live one (fail-open);
+    None makes the caller report UNKNOWN instead. The slot gets the same name check as
+    every other candidate - it is the soundness gate, not the marker's say-so.
+    """
+    root = Path(root)
+    marker = root / LAUNCHER_MARKER
+    try:
+        present = pathprobe.exists(marker) or pathprobe.is_symlink(marker)
+    except OSError:
+        return None
+    if not present:
+        return root
+    try:
+        raw = read_user_file(marker, _MAX_LAUNCHER_MARKER_BYTES)
+        target = raw.decode("utf-8").strip()
+    except (OSError, ValueError):
+        return None
+    if not target or "\n" in target or "\x00" in target:
+        return None
+    launcher = Path(target)
+    if not launcher.is_absolute():
+        return None
+    # os.path.realpath, not Path.resolve: the same answer on every supported interpreter
+    # (C-658); a loop or unreadable hop just yields a path whose name check fails below.
+    try:
+        slot = Path(os.path.realpath(launcher.parent / binary_name))
+    except (OSError, ValueError):
+        return None
+    data = _read_manifest(slot / "package.json")
+    if data is None or data.get("name") != binary_name:
+        return None
+    return slot
 
 
 def _conventional_package_roots(binary_name: str) -> "list[Path]":

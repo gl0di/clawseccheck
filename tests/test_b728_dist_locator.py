@@ -32,6 +32,7 @@ from _distgrounding import (
     require_dist,
 )
 from _realhome import REAL_HOME
+from clawseccheck import deptree
 
 TESTS_DIR = Path(__file__).resolve().parent
 
@@ -238,11 +239,19 @@ def test_the_docstring_states_that_green_means_live_not_correct():
 # ------------------------------------------------------- the test-only override (C-583)
 
 def test_openclaw_dist_root_default_matches_the_real_home_expression():
-    """Unset, `_openclaw_dist_root` must be byte-identical to the expression this module's
-    `OPENCLAW_DIST` was hard-coded to before CLAWSECCHECK-C-583."""
-    assert _distgrounding._openclaw_dist_root({}) == (
-        REAL_HOME / ".npm-global" / "lib" / "node_modules" / "openclaw" / "dist"
+    """Unset, `_openclaw_dist_root` starts from the expression this module's
+    `OPENCLAW_DIST` was hard-coded to before CLAWSECCHECK-C-583 (the npm root), and is
+    byte-identical to it whenever that root carries no launcher marker (B-1124)."""
+    assert _distgrounding.NPM_OPENCLAW_ROOT == (
+        REAL_HOME / ".npm-global" / "lib" / "node_modules" / "openclaw"
     )
+    followed = deptree.follow_launcher_marker(_distgrounding.NPM_OPENCLAW_ROOT, "openclaw")
+    expected = (followed or _distgrounding.NPM_OPENCLAW_ROOT) / "dist"
+    assert _distgrounding._openclaw_dist_root({}) == expected
+
+
+def test_openclaw_dist_root_without_a_marker_is_the_npm_root_dist(tmp_path):
+    assert _distgrounding._openclaw_dist_root({}, npm_root=tmp_path) == tmp_path / "dist"
 
 
 def test_openclaw_dist_root_honours_the_test_only_override(tmp_path):
@@ -258,9 +267,8 @@ def test_openclaw_dist_root_treats_an_empty_override_as_unset():
     resolve to `Path("")` — cwd — which would silently ground against whatever directory
     happens to be current instead of falling back to the real installed dist."""
     resolved = _distgrounding._openclaw_dist_root({_distgrounding.DIST_OVERRIDE_ENV: ""})
-    assert resolved == (
-        REAL_HOME / ".npm-global" / "lib" / "node_modules" / "openclaw" / "dist"
-    )
+    assert resolved == _distgrounding._openclaw_dist_root({})
+    assert resolved != Path("")
 
 
 def test_module_level_openclaw_dist_is_the_default_shaped_value():
